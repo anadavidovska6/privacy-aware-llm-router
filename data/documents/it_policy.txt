@@ -1,0 +1,6 @@
+IT Policy - PharmaTech MK
+
+Employees must use multi-factor authentication to access company systems.
+Passwords must not be shared with other employees.
+Any suspected security incident must be reported to the IT department.
+Access to confidential company information is restricted to authorized employees.
