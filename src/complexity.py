@@ -1,6 +1,8 @@
 
 import re
 
+from src.config import HIGH_COMPLEXITY_SCORE, MEDIUM_COMPLEXITY_SCORE
+
 
 def analyze_complexity(question: str) -> dict:
     """
@@ -152,10 +154,10 @@ def analyze_complexity(question: str) -> dict:
     # --------------------------------
     # 6. Determine complexity level
     # --------------------------------
-    if score >= 4:
+    if score >= HIGH_COMPLEXITY_SCORE:
         complexity_level = "high"
 
-    elif score >= 2:
+    elif score >= MEDIUM_COMPLEXITY_SCORE:
         complexity_level = "medium"
 
     else:

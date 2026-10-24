@@ -1,3 +1,4 @@
+import json
 import re
 import time
 from pathlib import Path
@@ -10,23 +11,29 @@ from src.embeddings import create_embedding, create_embeddings
 from src.language import detect_language
 from src.local_llm import generate_local
 from src.cloud_llm import generate_cloud
+from src.privacy import detect_pii, find_pii_entities
+from src.masking import mask, mask_texts, unmask
+from src.router import NOT_FOUND_MESSAGES
+from src.config import (
+    CHUNK_SIZE,
+    CHUNK_OVERLAP,
+    TOP_K,
+    LOCAL_MAX_CHUNKS,
+    BATCH_SIZE,
+    RELEVANCE_THRESHOLD,
+    RELATIVE_MARGIN,
+    DEFAULT_SENSITIVITY,
+)
 
 DOCUMENTS_DIR = Path("data/documents")
+LABELS_FILE = Path("data/document_labels.json")
 VECTORSTORE_DIR = "vectorstore"
-
-# ---- Config (сè на едно место) ----
-CHUNK_SIZE = 800
-CHUNK_OVERLAP = 100
-TOP_K = 3
-LOCAL_MAX_CHUNKS = 2   # помалку контекст = побрз локален одговор
-BATCH_SIZE = 16
-# Cosine distance (0 = идентично). ПРЕКАЛИБРИРАЈ по првиот тест со bge-m3:
-# постави го помеѓу дистанците на релевантни и нерелевантни прашања.
-RELEVANCE_THRESHOLD = 0.55
-RELATIVE_MARGIN = 0.12   # задржи само парчиња блиски до најдоброто
 
 COLLECTION_NAME = "enterprise_knowledge"
 COLLECTION_META = {"hnsw:space": "cosine"}
+
+# Sensitivity labels, from least to most sensitive.
+SENSITIVITY_LEVELS = ["public", "internal", "confidential"]
 
 client = chromadb.PersistentClient(path=VECTORSTORE_DIR)
 collection = client.get_or_create_collection(
@@ -138,13 +145,59 @@ def chunk_text(text: str, size: int = CHUNK_SIZE, overlap: int = CHUNK_OVERLAP) 
     return chunks
 
 
+# --------------------------------------------------
+# SENSITIVITY LABELS
+# --------------------------------------------------
+
+def load_document_labels(labels_file: Path = LABELS_FILE) -> dict:
+    if not labels_file.exists():
+        return {}
+    labels = json.loads(labels_file.read_text(encoding="utf-8"))
+    for name, label in labels.items():
+        if label not in SENSITIVITY_LEVELS:
+            raise ValueError(f"Invalid sensitivity '{label}' for {name} in {labels_file}")
+    return labels
+
+
+def get_document_sensitivity(filename: str, labels: dict | None = None) -> str:
+    if labels is None:
+        labels = load_document_labels()
+    return labels.get(filename, DEFAULT_SENSITIVITY)
+
+
+def chunk_sensitivity(text: str, document_sensitivity: str) -> str:
+    """A chunk with PII is confidential, whatever its document's label."""
+    if detect_pii(text)["contains_pii"]:
+        return "confidential"
+    return document_sensitivity
+
+
+def get_chunk_sensitivity(metadata: dict) -> str:
+    # Chunks indexed before labels existed have no "sensitivity" field,
+    # so fall back to the label of their file.
+    return metadata.get("sensitivity") or get_document_sensitivity(
+        metadata.get("source", "")
+    )
+
+
+def max_sensitivity(metadatas: list[dict]) -> str:
+    """Highest sensitivity among the chunks; "" when there are none."""
+    levels = [get_chunk_sensitivity(m) for m in metadatas if isinstance(m, dict)]
+    if not levels:
+        return ""
+    return max(levels, key=SENSITIVITY_LEVELS.index)
+
+
 def load_documents():
     documents = []
     supported = {".txt", ".pdf", ".docx"}
+    labels = load_document_labels()
 
     for file_path in sorted(DOCUMENTS_DIR.iterdir()):
         if not file_path.is_file() or file_path.suffix.lower() not in supported:
             continue
+
+        document_sensitivity = get_document_sensitivity(file_path.name, labels)
 
         chunk_index = 0
         for page_info in extract_text(file_path):
@@ -156,6 +209,7 @@ def load_documents():
                     "text": chunk,
                     "source": file_path.name,
                     "page": page_info["page"],
+                    "sensitivity": chunk_sensitivity(chunk, document_sensitivity),
                 })
                 chunk_index += 1
 
@@ -193,7 +247,8 @@ def index_documents():
             documents=[d["text"] for d in batch],
             embeddings=embeddings,
             metadatas=[
-                {"source": d["source"], "page": d["page"] or 0}
+                {"source": d["source"], "page": d["page"] or 0,
+                 "sensitivity": d["sensitivity"]}
                 for d in batch
             ],
         )
@@ -263,6 +318,8 @@ SYSTEM_PROMPTS = {
 - Бројки, рокови, износи, улоги и членови од закон пренеси ги точно како во изворот.
 - Разликувај ги обврските на улогата од лицето што ја има улогата.
 - Текст во квадратни загради, на пр. [Security owner role], е ознака во шаблон, а не вистинско име.
+- Ознаките со големи букви и број во квадратни загради, на пр. [EMAIL_1] или [EMPLOYEE_ID_1],
+  заменуваат лични податоци: мора да се задржат точно како што се напишани, без превод или промена.
 - Ако одговорот не е наведен во контекстот, напиши:
   „Оваа информација не е наведена во достапните документи.“
 
@@ -281,6 +338,8 @@ ACCURACY:
 - Copy numbers, deadlines, amounts, roles and article numbers exactly as in the source.
 - Distinguish a role's responsibilities from the person holding that role.
 - Text in square brackets, e.g. [Security owner role], is a template placeholder, not a name.
+- Placeholders in square brackets like [EMAIL_1] must be kept exactly as written.
+  They stand for personal data; do not translate or change them.
 - If the context does not contain the answer, write:
   "This information is not specified in the available documents."
 
@@ -295,17 +354,15 @@ USER_TEMPLATES = {
     "en": "Context:\n{context}\n\nQuestion: {question}\n\nAnswer (in English):",
 }
 
-NOT_FOUND_MESSAGES = {
-    "mk": "Не се пронајдени доволно релевантни информации во интерните документи.",
-    "en": "No sufficiently relevant information was found in the internal documents.",
-}
-
-
-def ask_question(question: str, model_choice: str = "Local (Ollama)",
-                 retrieval_results=None, stream: bool = False):
+def prepare_prompt(question: str, model_choice: str = "Local (Ollama)",
+                   retrieval_results=None, mask_pii: bool = False) -> dict:
     """
-    Returns (answer, sources). With stream=True and the local model,
-    answer is a generator of text pieces instead of a string.
+    Build the prompts for one question.
+
+    With mask_pii=True, personal data in the question and in every
+    context chunk is replaced by placeholders, so user_prompt is
+    exactly what may be sent to the cloud. mapping holds the real
+    values and must stay local.
     """
     language = detect_language(question)
     retrieval_start = time.perf_counter()
@@ -328,9 +385,31 @@ def ask_question(question: str, model_choice: str = "Local (Ollama)",
         sources = sources[:LOCAL_MAX_CHUNKS]
         distances = distances[:LOCAL_MAX_CHUNKS]
 
+    prepared = {
+        "language": language,
+        "sources": sources,
+        "system_prompt": SYSTEM_PROMPTS[language],
+        "user_prompt": "",
+        "mapping": {},
+        "masked": mask_pii,
+    }
+
     if not texts:
         print("No documents passed the relevance threshold.")
-        return NOT_FOUND_MESSAGES[language], []
+        return prepared
+
+    print("\n--- SELECTED CONTEXT ---")
+    for index, (text, source, distance) in enumerate(zip(texts, sources, distances), start=1):
+        print(f"\n[S{index}] Source: {source.get('source')}")
+        print(f"Distance: {distance:.4f}")
+        print("Text:", text[:300])
+
+    mapping = {}
+    if mask_pii:
+        # The question goes first, so its values get the low numbers;
+        # the same value in a chunk gets the same placeholder.
+        question, mapping = mask(question, find_pii_entities(question))
+        texts, mapping = mask_texts(texts, mapping)
 
     context_parts = []
     for index, (text, source) in enumerate(zip(texts, sources), start=1):
@@ -340,26 +419,55 @@ def ask_question(question: str, model_choice: str = "Local (Ollama)",
         context_parts.append(f"[S{index}] Source: {name}{location}\n{text}")
 
     context = "\n\n---\n\n".join(context_parts)
-
-    print("\n--- SELECTED CONTEXT ---")
-    for index, (text, source, distance) in enumerate(zip(texts, sources, distances), start=1):
-        print(f"\n[S{index}] Source: {source.get('source')}")
-        print(f"Distance: {distance:.4f}")
-        print("Text:", text[:300])
-
-    system_prompt = SYSTEM_PROMPTS[language]
     user_prompt = USER_TEMPLATES[language].format(context=context, question=question)
+
+    # Last safety net before anything leaves the machine.
+    if mask_pii:
+        leaked = [v for v in mapping.values() if v in user_prompt]
+        if leaked or find_pii_entities(user_prompt):
+            raise RuntimeError("Masking failed: personal data is still in the prompt.")
 
     print(f"Retrieval time: {retrieval_seconds:.2f}s, language: {language}")
 
+    prepared["user_prompt"] = user_prompt
+    prepared["mapping"] = mapping
+    return prepared
+
+
+def generate_answer(prepared: dict, model_choice: str = "Local (Ollama)",
+                    stream: bool = False):
+    """
+    Answer a prepared prompt. With stream=True and the local model,
+    the answer is a generator of text pieces instead of a string.
+    Placeholders in a masked cloud answer are replaced by the real values.
+    """
+    if not prepared["user_prompt"]:
+        return NOT_FOUND_MESSAGES[prepared["language"]]
+
+    system_prompt = prepared["system_prompt"]
+    user_prompt = prepared["user_prompt"]
+
     if model_choice == "Local (Ollama)":
-        return generate_local(system_prompt, user_prompt, stream=stream), sources
+        if prepared["masked"]:
+            raise ValueError("The local model gets the original text, not a masked prompt.")
+        return generate_local(system_prompt, user_prompt, stream=stream)
 
     generation_start = time.perf_counter()
     answer = generate_cloud(system_prompt, user_prompt)
     print(f"Generation time: {time.perf_counter() - generation_start:.2f}s")
 
-    return answer, sources
+    return unmask(answer, prepared["mapping"])
+
+
+def ask_question(question: str, model_choice: str = "Local (Ollama)",
+                 retrieval_results=None, stream: bool = False,
+                 mask_pii: bool = False):
+    """
+    Returns (answer, sources). With stream=True and the local model,
+    answer is a generator of text pieces instead of a string.
+    """
+    prepared = prepare_prompt(question, model_choice, retrieval_results, mask_pii)
+    return generate_answer(prepared, model_choice, stream), prepared["sources"]
 
 
 if __name__ == "__main__":

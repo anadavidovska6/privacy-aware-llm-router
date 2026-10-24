@@ -5,3 +5,4 @@ protobuf~=7.36.2
 streamlit~=1.64.0
 pymupdf~=1.28.2
 python-docx~=1.2.0
+pytest~=9.1.1

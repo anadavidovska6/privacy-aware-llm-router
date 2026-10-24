@@ -5,8 +5,17 @@ import time
 import streamlit as st
 
 from src.logger import log_event
-from src.router import route_question
-from src.rag import index_documents, ask_question, retrieve_documents, filter_results
+from src.router import route_question, CLOUD_MODEL, LOCAL_MODEL, NO_MODEL
+from src.language import detect_language
+from src.rag import (
+    index_documents,
+    ask_question,
+    prepare_prompt,
+    generate_answer,
+    retrieve_documents,
+    filter_results,
+    max_sensitivity,
+)
 from src.privacy import detect_pii
 from src.complexity import analyze_complexity
 from src.local_llm import warmup_local
@@ -95,7 +104,7 @@ if ask_button:
 
     privacy_result = {}
     complexity_result = {}
-    routing_result = {}
+    routing_reason = ""
 
     selected_model = ""
     actual_model = ""
@@ -103,6 +112,8 @@ if ask_button:
     sources = []
 
     evidence_count = 0
+    context_sensitivity = ""
+    masked_entities = 0
     fallback_used = False
     cloud_error_message = ""
 
@@ -165,11 +176,18 @@ if ask_button:
         filtered_sources = filtered_retrieval_results["metadatas"][0]
         evidence_count = len(filtered_texts)
 
+        # Checked on every chunk that passed the filter, because the
+        # cloud model would receive all of them.
+        context_sensitivity = max_sensitivity(filtered_sources)
+
         # За калибрација на прагот: покажи ги дистанците на сите вратени парчиња
         all_distances = retrieval_results.get("distances", [[]])[0] or []
         st.caption("Distances: " + ", ".join(f"{d:.3f}" for d in all_distances))
 
         st.write(f"Relevant documents: **{evidence_count}**")
+
+        if context_sensitivity:
+            st.write(f"Context sensitivity: **{context_sensitivity}**")
 
 
         if evidence_count == 0:
@@ -185,26 +203,24 @@ if ask_button:
 
         st.subheader("🔀 Routing Decision")
 
-        routing_result = route_question(
-            privacy_result,
-            complexity_result,
-            evidence_count
+        decision = route_question(
+            evidence_count=evidence_count,
+            context_sensitivity=context_sensitivity,
+            privacy_risk=privacy_risk,
+            language=detect_language(question),
+            complexity_level=complexity_level
         )
 
-        selected_model = routing_result.get(
-            "model",
-            "Local (Ollama)"
-        )
-
+        selected_model = decision.model
         actual_model = selected_model
-
-        routing_reason = routing_result.get(
-            "reason",
-            "Default routing decision."
-        )
+        routing_reason = decision.reason
 
         st.write(f"Selected model: **{selected_model}**")
         st.write(f"Reason: {routing_reason}")
+
+        # Filled once the cloud prompt is built, so it shows
+        # exactly what leaves the machine.
+        cloud_prompt_box = st.container()
 
 
         # ------------------------------------------
@@ -223,10 +239,10 @@ if ask_button:
         def answer_locally():
             # Streams the answer so the first words appear
             # as soon as the local model starts writing.
-            with st.spinner("Generating answer using Local (Ollama)..."):
+            with st.spinner(f"Generating answer using {LOCAL_MODEL}..."):
                 local_answer, local_sources = ask_question(
                     question,
-                    "Local (Ollama)",
+                    LOCAL_MODEL,
                     filtered_retrieval_results,
                     stream=True
                 )
@@ -242,16 +258,49 @@ if ask_button:
             )
             return streamed, local_sources
 
-        if selected_model == "Cloud (Gemini)":
+        if selected_model == NO_MODEL:
+            # No relevant evidence: answer without calling any model.
+            answer = decision.answer
+            answer_box.write(answer)
+
+        elif selected_model == CLOUD_MODEL:
             cloud_start = time.perf_counter()
 
             try:
-                with st.spinner("Generating answer using Cloud (Gemini)..."):
-                    answer, sources = ask_question(
-                        question,
-                        selected_model,
-                        filtered_retrieval_results
-                    )
+                cloud_prompt = prepare_prompt(
+                    question,
+                    selected_model,
+                    filtered_retrieval_results,
+                    mask_pii=decision.use_masking
+                )
+                masked_entities = len(cloud_prompt["mapping"])
+
+                if cloud_prompt["user_prompt"]:
+                    with cloud_prompt_box:
+                        if cloud_prompt["masked"]:
+                            st.write(
+                                "Masked before sending: "
+                                f"**{masked_entities}** entities"
+                            )
+
+                        with st.expander("Text sent to Gemini"):
+                            st.caption("System prompt")
+                            st.code(
+                                cloud_prompt["system_prompt"],
+                                language=None,
+                                wrap_lines=True
+                            )
+                            st.caption("User prompt")
+                            st.code(
+                                cloud_prompt["user_prompt"],
+                                language=None,
+                                wrap_lines=True
+                            )
+
+                with st.spinner(f"Generating answer using {CLOUD_MODEL}..."):
+                    # The answer comes back with the real values restored.
+                    answer = generate_answer(cloud_prompt, selected_model)
+                    sources = cloud_prompt["sources"]
 
                 cloud_latency_seconds = round(
                     time.perf_counter() - cloud_start, 2
@@ -272,8 +321,10 @@ if ask_button:
                     f"Reason: {cloud_error_message}"
                 )
 
-                actual_model = "Local (Ollama)"
+                actual_model = LOCAL_MODEL
                 fallback_used = True
+
+                # The local model gets the original, unmasked text.
 
                 fallback_start = time.perf_counter()
 
@@ -286,7 +337,7 @@ if ask_button:
         else:
             answer, sources = answer_locally()
 
-        if selected_model == "Cloud (Gemini)":
+        if selected_model == CLOUD_MODEL:
             st.caption(
                 f"Cloud attempt: {cloud_latency_seconds} seconds"
             )
@@ -326,6 +377,8 @@ if ask_button:
 
         log_event({
             "privacy_risk": privacy_result.get("risk_level", ""),
+            "context_sensitivity": context_sensitivity,
+            "masked_entities": masked_entities,
             "complexity_level": complexity_result.get(
                 "complexity_level",
                 ""
@@ -334,7 +387,7 @@ if ask_button:
             "evidence_count": evidence_count,
             "selected_model": selected_model,
             "actual_model": actual_model,
-            "routing_reason": routing_result.get("reason", ""),
+            "routing_reason": routing_reason,
             "fallback_used": fallback_used,
             "fallback_reason": cloud_error_message,
             "latency_seconds": latency_seconds,
@@ -357,16 +410,16 @@ if ask_button:
         st.markdown("### 📄 Sources")
 
         if sources:
-            unique_sources = list(
-                dict.fromkeys(
-                    source.get("source", "Unknown source")
-                    for source in sources
-                    if isinstance(source, dict)
-                )
-            )
+            # One line per file, with the highest sensitivity
+            # of its chunks that were used.
+            chunks_by_source = {}
+            for source in sources:
+                if isinstance(source, dict):
+                    name = source.get("source", "Unknown source")
+                    chunks_by_source.setdefault(name, []).append(source)
 
-            for source_name in unique_sources:
-                st.write(f"- {source_name}")
+            for source_name, chunks in chunks_by_source.items():
+                st.write(f"- {source_name} — `{max_sensitivity(chunks)}`")
         else:
             st.write("No source documents were returned.")
 
@@ -392,6 +445,8 @@ if ask_button:
         try:
             log_event({
                 "privacy_risk": privacy_result.get("risk_level", ""),
+                "context_sensitivity": context_sensitivity,
+                "masked_entities": masked_entities,
                 "complexity_level": complexity_result.get(
                     "complexity_level",
                     ""
@@ -400,7 +455,7 @@ if ask_button:
                 "evidence_count": evidence_count,
                 "selected_model": selected_model,
                 "actual_model": actual_model,
-                "routing_reason": routing_result.get("reason", ""),
+                "routing_reason": routing_reason,
                 "fallback_used": fallback_used,
                 "fallback_reason": cloud_error_message,
                 "latency_seconds": latency_seconds,
