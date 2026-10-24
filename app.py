@@ -14,6 +14,7 @@ from src.rag import (
     generate_answer,
     retrieve_documents,
     filter_results,
+    get_chunk_sensitivity,
     max_sensitivity,
 )
 from src.privacy import detect_pii
@@ -113,6 +114,7 @@ if ask_button:
 
     evidence_count = 0
     context_sensitivity = ""
+    excluded_confidential = 0
     masked_entities = 0
     fallback_used = False
     cloud_error_message = ""
@@ -176,8 +178,11 @@ if ask_button:
         filtered_sources = filtered_retrieval_results["metadatas"][0]
         evidence_count = len(filtered_texts)
 
-        # Checked on every chunk that passed the filter, because the
-        # cloud model would receive all of them.
+        # Most relevant chunk first; the router checks the top chunk and
+        # counts the confidential ones left out of a cloud context.
+        chunk_sensitivities = [
+            get_chunk_sensitivity(source) for source in filtered_sources
+        ]
         context_sensitivity = max_sensitivity(filtered_sources)
 
         # За калибрација на прагот: покажи ги дистанците на сите вратени парчиња
@@ -204,8 +209,7 @@ if ask_button:
         st.subheader("🔀 Routing Decision")
 
         decision = route_question(
-            evidence_count=evidence_count,
-            context_sensitivity=context_sensitivity,
+            chunk_sensitivities=chunk_sensitivities,
             privacy_risk=privacy_risk,
             language=detect_language(question),
             complexity_level=complexity_level
@@ -214,6 +218,7 @@ if ask_button:
         selected_model = decision.model
         actual_model = selected_model
         routing_reason = decision.reason
+        excluded_confidential = decision.excluded_confidential
 
         st.write(f"Selected model: **{selected_model}**")
         st.write(f"Reason: {routing_reason}")
@@ -275,6 +280,17 @@ if ask_button:
                 )
                 masked_entities = len(cloud_prompt["mapping"])
 
+                if cloud_prompt["excluded_sources"]:
+                    with cloud_prompt_box:
+                        st.write("Excluded from cloud context:")
+                        for source in cloud_prompt["excluded_sources"]:
+                            name = source.get("source", "Unknown source")
+                            page = source.get("page")
+                            location = f", page {page}" if page else ""
+                            st.write(
+                                f"- {name}{location} — `confidential`, kept local"
+                            )
+
                 if cloud_prompt["user_prompt"]:
                     with cloud_prompt_box:
                         if cloud_prompt["masked"]:
@@ -324,7 +340,8 @@ if ask_button:
                 actual_model = LOCAL_MODEL
                 fallback_used = True
 
-                # The local model gets the original, unmasked text.
+                # The local model gets the original, unmasked text
+                # and may use every chunk, confidential ones included.
 
                 fallback_start = time.perf_counter()
 
@@ -378,6 +395,7 @@ if ask_button:
         log_event({
             "privacy_risk": privacy_result.get("risk_level", ""),
             "context_sensitivity": context_sensitivity,
+            "excluded_confidential": excluded_confidential,
             "masked_entities": masked_entities,
             "complexity_level": complexity_result.get(
                 "complexity_level",
@@ -446,6 +464,7 @@ if ask_button:
             log_event({
                 "privacy_risk": privacy_result.get("risk_level", ""),
                 "context_sensitivity": context_sensitivity,
+                "excluded_confidential": excluded_confidential,
                 "masked_entities": masked_entities,
                 "complexity_level": complexity_result.get(
                     "complexity_level",

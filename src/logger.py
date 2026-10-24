@@ -6,7 +6,7 @@ from src.masking import mask
 from src.privacy import find_pii_entities
 
 LOG_FILE = Path("results/routing_logs.csv")
-FIELDS = ["timestamp", "privacy_risk", "context_sensitivity", "masked_entities",
+FIELDS = ["timestamp", "privacy_risk", "context_sensitivity", "excluded_confidential", "masked_entities",
           "complexity_level", "complexity_score",
           "evidence_count", "selected_model", "actual_model", "routing_reason",
           "fallback_used", "fallback_reason", "latency_seconds", "status", "sources"]
@@ -43,6 +43,7 @@ def log_event(data: dict, log_file: Path = LOG_FILE):
     exists = log_file.exists()
     row = {f: data.get(f, "") for f in FIELDS}
     row["timestamp"] = datetime.now(timezone.utc).isoformat()
+    row["excluded_confidential"] = data.get("excluded_confidential", 0)
     row["masked_entities"] = data.get("masked_entities", 0)
     row["evidence_count"] = data.get("evidence_count", 0)
     row["fallback_used"] = data.get("fallback_used", False)

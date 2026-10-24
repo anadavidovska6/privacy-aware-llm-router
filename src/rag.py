@@ -13,7 +13,7 @@ from src.local_llm import generate_local
 from src.cloud_llm import generate_cloud
 from src.privacy import detect_pii, find_pii_entities
 from src.masking import mask, mask_texts, unmask
-from src.router import NOT_FOUND_MESSAGES
+from src.router import NOT_FOUND_MESSAGES, LOCAL_MODEL
 from src.config import (
     CHUNK_SIZE,
     CHUNK_OVERLAP,
@@ -354,7 +354,7 @@ USER_TEMPLATES = {
     "en": "Context:\n{context}\n\nQuestion: {question}\n\nAnswer (in English):",
 }
 
-def prepare_prompt(question: str, model_choice: str = "Local (Ollama)",
+def prepare_prompt(question: str, model_choice: str = LOCAL_MODEL,
                    retrieval_results=None, mask_pii: bool = False) -> dict:
     """
     Build the prompts for one question.
@@ -363,6 +363,9 @@ def prepare_prompt(question: str, model_choice: str = "Local (Ollama)",
     context chunk is replaced by placeholders, so user_prompt is
     exactly what may be sent to the cloud. mapping holds the real
     values and must stay local.
+
+    For any model other than the local one, confidential chunks are
+    left out of the prompt and listed in excluded_sources.
     """
     language = detect_language(question)
     retrieval_start = time.perf_counter()
@@ -380,14 +383,26 @@ def prepare_prompt(question: str, model_choice: str = "Local (Ollama)",
 
     # The local model runs on CPU, where reading the prompt is the slowest
     # part, so it only gets the best chunks.
-    if model_choice == "Local (Ollama)":
+    excluded_sources = []
+
+    if model_choice == LOCAL_MODEL:
         texts = texts[:LOCAL_MAX_CHUNKS]
         sources = sources[:LOCAL_MAX_CHUNKS]
         distances = distances[:LOCAL_MAX_CHUNKS]
+    else:
+        # Confidential chunks never leave the machine, whatever the
+        # router decided.
+        keep = [i for i, s in enumerate(sources)
+                if get_chunk_sensitivity(s) != "confidential"]
+        excluded_sources = [s for i, s in enumerate(sources) if i not in keep]
+        texts = [texts[i] for i in keep]
+        sources = [sources[i] for i in keep]
+        distances = [distances[i] for i in keep]
 
     prepared = {
         "language": language,
         "sources": sources,
+        "excluded_sources": excluded_sources,
         "system_prompt": SYSTEM_PROMPTS[language],
         "user_prompt": "",
         "mapping": {},
@@ -434,7 +449,7 @@ def prepare_prompt(question: str, model_choice: str = "Local (Ollama)",
     return prepared
 
 
-def generate_answer(prepared: dict, model_choice: str = "Local (Ollama)",
+def generate_answer(prepared: dict, model_choice: str = LOCAL_MODEL,
                     stream: bool = False):
     """
     Answer a prepared prompt. With stream=True and the local model,
@@ -447,7 +462,7 @@ def generate_answer(prepared: dict, model_choice: str = "Local (Ollama)",
     system_prompt = prepared["system_prompt"]
     user_prompt = prepared["user_prompt"]
 
-    if model_choice == "Local (Ollama)":
+    if model_choice == LOCAL_MODEL:
         if prepared["masked"]:
             raise ValueError("The local model gets the original text, not a masked prompt.")
         return generate_local(system_prompt, user_prompt, stream=stream)
@@ -459,7 +474,7 @@ def generate_answer(prepared: dict, model_choice: str = "Local (Ollama)",
     return unmask(answer, prepared["mapping"])
 
 
-def ask_question(question: str, model_choice: str = "Local (Ollama)",
+def ask_question(question: str, model_choice: str = LOCAL_MODEL,
                  retrieval_results=None, stream: bool = False,
                  mask_pii: bool = False):
     """

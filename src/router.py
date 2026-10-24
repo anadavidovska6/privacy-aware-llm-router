@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from src import config
 
@@ -14,16 +14,16 @@ NOT_FOUND_MESSAGES = {
 
 @dataclass(frozen=True)
 class RoutingDecision:
-    model: str                 # LOCAL_MODEL, CLOUD_MODEL or NO_MODEL
+    model: str                     # LOCAL_MODEL, CLOUD_MODEL or NO_MODEL
     reason: str
-    use_masking: bool = False  # mask personal data before the cloud call
-    answer: str | None = None  # set when no model is called
+    use_masking: bool = False      # mask personal data before the cloud call
+    answer: str | None = None      # set when no model is called
+    excluded_confidential: int = 0  # confidential chunks left out of the cloud context
 
 
 def route_question(
     *,
-    evidence_count: int,
-    context_sensitivity: str,
+    chunk_sensitivities: list[str],
     privacy_risk: str,
     language: str,
     complexity_level: str,
@@ -33,10 +33,10 @@ def route_question(
     """
     Decide which model answers a question. The first matching rule wins.
 
-    context_sensitivity is the highest sensitivity label among the
-    retrieved chunks ("" when there are none). The two flags default
-    to the values in src/config.py; pass them to compare settings
-    in the evaluation.
+    chunk_sensitivities holds the sensitivity label of each relevant
+    chunk, most relevant first (empty when nothing was relevant).
+    The two flags default to the values in src/config.py; pass them
+    to compare settings in the evaluation.
     """
     if allow_masked_cloud is None:
         allow_masked_cloud = config.ALLOW_MASKED_CLOUD
@@ -44,20 +44,47 @@ def route_question(
         route_mk_to_cloud = config.ROUTE_MK_TO_CLOUD
 
     # Rule 1: No relevant evidence means no model is called.
-    if evidence_count == 0:
+    if not chunk_sensitivities:
         return RoutingDecision(
             model=NO_MODEL,
             reason="No relevant evidence was found.",
             answer=NOT_FOUND_MESSAGES.get(language, NOT_FOUND_MESSAGES["en"]),
         )
 
-    # Rule 2: Confidential documents never leave the machine,
-    # not even masked.
-    if context_sensitivity == "confidential":
+    # Rule 2: When the best evidence is confidential, the answer depends
+    # on it, so the question stays local.
+    if chunk_sensitivities[0] == "confidential":
         return RoutingDecision(
             model=LOCAL_MODEL,
-            reason="Retrieved documents are confidential.",
+            reason="The most relevant document is confidential.",
         )
+
+    decision = _route_by_question(
+        privacy_risk, language, complexity_level,
+        allow_masked_cloud, route_mk_to_cloud,
+    )
+
+    # Lower-ranked confidential chunks are left out of the cloud context.
+    # A local answer may still use them.
+    excluded = chunk_sensitivities.count("confidential")
+    if decision.model == CLOUD_MODEL and excluded:
+        decision = replace(
+            decision,
+            reason=f"{decision.reason} {excluded} confidential chunk(s) excluded from cloud context.",
+            excluded_confidential=excluded,
+        )
+
+    return decision
+
+
+def _route_by_question(
+    privacy_risk: str,
+    language: str,
+    complexity_level: str,
+    allow_masked_cloud: bool,
+    route_mk_to_cloud: bool,
+) -> RoutingDecision:
+    """Rules 3-6, which look only at the question."""
 
     # Rule 3: Personal data in the question is masked before the
     # cloud call, or the question stays local.
