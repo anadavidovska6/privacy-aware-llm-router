@@ -4,3 +4,6 @@ __pycache__/
 vectorstore/
 .idea/
 *.pyc
+
+# Runtime routing logs (evaluation results in results/eval/ stay tracked)
+results/routing_logs*.csv
