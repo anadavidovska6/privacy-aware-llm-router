@@ -77,6 +77,46 @@ def route_question(
     return decision
 
 
+def cloud_escalation(
+    *,
+    chunk_sensitivities: list[str],
+    privacy_risk: str,
+    allow_masked_cloud: bool | None = None,
+) -> RoutingDecision | None:
+    """
+    Decide whether a local answer that failed verification may be sent
+    to the cloud. Returns the cloud decision, or None when the routing
+    rules do not allow the cloud: no evidence, a confidential top chunk,
+    or personal data while masked cloud calls are switched off.
+    Lower-ranked confidential chunks are excluded and personal data is
+    masked, as for a question routed to the cloud directly.
+    """
+    if allow_masked_cloud is None:
+        allow_masked_cloud = config.ALLOW_MASKED_CLOUD
+
+    if not chunk_sensitivities or chunk_sensitivities[0] == "confidential":
+        return None
+
+    use_masking = privacy_risk != "low"
+    if use_masking and not allow_masked_cloud:
+        return None
+
+    reason = "Local answer failed verification."
+    if use_masking:
+        reason += " Personal data masked before sending to cloud."
+
+    excluded = chunk_sensitivities.count("confidential")
+    if excluded:
+        reason += f" {excluded} confidential chunk(s) excluded from cloud context."
+
+    return RoutingDecision(
+        model=CLOUD_MODEL,
+        reason=reason,
+        use_masking=use_masking,
+        excluded_confidential=excluded,
+    )
+
+
 def _route_by_question(
     privacy_risk: str,
     language: str,

@@ -13,6 +13,11 @@ ALLOW_MASKED_CLOUD = True
 # model gives poor Macedonian answers.
 ROUTE_MK_TO_CLOUD = True
 
+# When True, local answers are checked by src/verification.py. A failed
+# answer goes to the cloud when the routing rules allow it; otherwise
+# it is shown with a warning.
+VERIFY_LOCAL = True
+
 
 # --------------------------------------------------
 # CHUNKING AND INDEXING
@@ -32,6 +37,7 @@ DEFAULT_SENSITIVITY = "internal"
 
 TOP_K = 3
 LOCAL_MAX_CHUNKS = 2      # помалку контекст = побрз локален одговор
+LOCAL_MAX_CHUNKS_COMPLEX = 3  # for medium and high complexity questions
 
 # Cosine distance (0 = идентично). ПРЕКАЛИБРИРАЈ по првиот тест со bge-m3:
 # постави го помеѓу дистанците на релевантни и нерелевантни прашања.

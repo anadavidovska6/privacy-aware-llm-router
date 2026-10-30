@@ -10,7 +10,9 @@ FIELDS = ["timestamp", "privacy_risk", "context_sensitivity", "retrieved_sensiti
           "excluded_confidential", "masked_entities",
           "complexity_level", "complexity_score",
           "evidence_count", "selected_model", "actual_model", "routing_reason",
-          "fallback_used", "fallback_reason", "latency_seconds", "status", "sources"]
+          "fallback_used", "fallback_reason",
+          "verification_passed", "verification_failures", "escalated",
+          "latency_seconds", "status", "sources"]
 
 
 def _fmt_source(s) -> str:
@@ -48,6 +50,8 @@ def log_event(data: dict, log_file: Path = LOG_FILE):
     row["masked_entities"] = data.get("masked_entities", 0)
     row["evidence_count"] = data.get("evidence_count", 0)
     row["fallback_used"] = data.get("fallback_used", False)
+    row["escalated"] = data.get("escalated", False)
+    row["verification_failures"] = "; ".join(data.get("verification_failures", []))
     row["sources"] = "; ".join(_fmt_source(s) for s in data.get("sources", []))
     row = {f: _scrub(v) for f, v in row.items()}
     with log_file.open("a", newline="", encoding="utf-8") as f:

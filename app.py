@@ -5,11 +5,16 @@ import time
 import streamlit as st
 
 from src.logger import log_event
-from src.router import route_question, CLOUD_MODEL, LOCAL_MODEL, NO_MODEL
+from src.router import (
+    route_question,
+    cloud_escalation,
+    CLOUD_MODEL,
+    LOCAL_MODEL,
+    NO_MODEL,
+)
 from src.language import detect_language
 from src.rag import (
     index_documents,
-    ask_question,
     prepare_prompt,
     generate_answer,
     retrieve_documents,
@@ -17,7 +22,8 @@ from src.rag import (
     get_chunk_sensitivity,
     max_sensitivity,
 )
-from src.config import HYBRID_RETRIEVAL
+from src.config import HYBRID_RETRIEVAL, VERIFY_LOCAL
+from src.verification import verify_prepared
 from src.privacy import detect_pii
 from src.complexity import analyze_complexity
 from src.local_llm import warmup_local
@@ -120,6 +126,9 @@ if ask_button:
     masked_entities = 0
     fallback_used = False
     cloud_error_message = ""
+    verification_passed = ""       # empty when no answer was verified
+    verification_failures = []
+    escalated = False
 
     try:
         # ------------------------------------------
@@ -251,7 +260,7 @@ if ask_button:
 
 
         # ------------------------------------------
-        # 5. GENERATE ANSWER + FALLBACK
+        # 5. GENERATE ANSWER + FALLBACK + VERIFICATION
         # ------------------------------------------
 
 
@@ -267,23 +276,86 @@ if ask_button:
             # Streams the answer so the first words appear
             # as soon as the local model starts writing.
             with st.spinner(f"Generating answer using {LOCAL_MODEL}..."):
-                local_answer, local_sources = ask_question(
+                local_prompt = prepare_prompt(
                     question,
                     LOCAL_MODEL,
                     filtered_retrieval_results,
+                    complexity_level=complexity_level
+                )
+                local_answer = generate_answer(
+                    local_prompt,
+                    LOCAL_MODEL,
                     stream=True
                 )
 
                 if isinstance(local_answer, str):
                     answer_box.write(local_answer)
-                    return local_answer, local_sources
+                    return local_answer, local_prompt
 
                 first_piece = next(local_answer, "")
 
             streamed = answer_box.write_stream(
                 itertools.chain([first_piece], local_answer)
             )
-            return streamed, local_sources
+            return streamed, local_prompt
+
+        def prepare_cloud_prompt(cloud_decision, box):
+            # Shows exactly what leaves the machine.
+            cloud_prompt = prepare_prompt(
+                question,
+                CLOUD_MODEL,
+                filtered_retrieval_results,
+                mask_pii=cloud_decision.use_masking
+            )
+
+            with box:
+                if cloud_prompt["excluded_sources"]:
+                    st.write("Excluded from cloud context:")
+                    for source in cloud_prompt["excluded_sources"]:
+                        name = source.get("source", "Unknown source")
+                        page = source.get("page")
+                        location = f", page {page}" if page else ""
+                        st.write(
+                            f"- {name}{location} — `confidential`, kept local"
+                        )
+
+                    st.write(
+                        "Context sensitivity sent to cloud: "
+                        f"**{max_sensitivity(cloud_prompt['sources'])}** "
+                        f"(retrieved: {retrieved_sensitivity})"
+                    )
+
+                if cloud_prompt["user_prompt"]:
+                    if cloud_prompt["masked"]:
+                        st.write(
+                            "Masked before sending: "
+                            f"**{len(cloud_prompt['mapping'])}** entities"
+                        )
+
+                    with st.expander("Text sent to Gemini"):
+                        st.caption("System prompt")
+                        st.code(
+                            cloud_prompt["system_prompt"],
+                            language=None,
+                            wrap_lines=True
+                        )
+                        st.caption("User prompt")
+                        st.code(
+                            cloud_prompt["user_prompt"],
+                            language=None,
+                            wrap_lines=True
+                        )
+
+            return cloud_prompt
+
+        def show_verification(result):
+            if result.passed:
+                answer_box.caption("Verification passed.")
+            else:
+                answer_box.warning(
+                    "Answer failed verification: "
+                    + "; ".join(result.failures)
+                )
 
         if selected_model == NO_MODEL:
             # No relevant evidence: answer without calling any model.
@@ -294,54 +366,11 @@ if ask_button:
             cloud_start = time.perf_counter()
 
             try:
-                cloud_prompt = prepare_prompt(
-                    question,
-                    selected_model,
-                    filtered_retrieval_results,
-                    mask_pii=decision.use_masking
-                )
+                cloud_prompt = prepare_cloud_prompt(decision, cloud_prompt_box)
                 masked_entities = len(cloud_prompt["mapping"])
 
                 if cloud_prompt["excluded_sources"]:
-                    with cloud_prompt_box:
-                        st.write("Excluded from cloud context:")
-                        for source in cloud_prompt["excluded_sources"]:
-                            name = source.get("source", "Unknown source")
-                            page = source.get("page")
-                            location = f", page {page}" if page else ""
-                            st.write(
-                                f"- {name}{location} — `confidential`, kept local"
-                            )
-
                     context_sensitivity = max_sensitivity(cloud_prompt["sources"])
-                    with cloud_prompt_box:
-                        st.write(
-                            "Context sensitivity sent to cloud: "
-                            f"**{context_sensitivity}** "
-                            f"(retrieved: {retrieved_sensitivity})"
-                        )
-
-                if cloud_prompt["user_prompt"]:
-                    with cloud_prompt_box:
-                        if cloud_prompt["masked"]:
-                            st.write(
-                                "Masked before sending: "
-                                f"**{masked_entities}** entities"
-                            )
-
-                        with st.expander("Text sent to Gemini"):
-                            st.caption("System prompt")
-                            st.code(
-                                cloud_prompt["system_prompt"],
-                                language=None,
-                                wrap_lines=True
-                            )
-                            st.caption("User prompt")
-                            st.code(
-                                cloud_prompt["user_prompt"],
-                                language=None,
-                                wrap_lines=True
-                            )
 
                 with st.spinner(f"Generating answer using {CLOUD_MODEL}..."):
                     # The answer comes back with the real values restored.
@@ -353,6 +382,12 @@ if ask_button:
                 )
 
                 answer_box.write(answer)
+
+                # Cloud answers are only checked and logged, never escalated.
+                verification = verify_prepared(answer, question, cloud_prompt)
+                verification_passed = verification.passed
+                verification_failures = verification.failures
+                show_verification(verification)
 
             except Exception as error:
                 cloud_latency_seconds = round(
@@ -376,16 +411,97 @@ if ask_button:
 
                 fallback_start = time.perf_counter()
 
-                answer, sources = answer_locally()
+                answer, local_prompt = answer_locally()
+                sources = local_prompt["sources"]
 
                 fallback_latency_seconds = round(
                     time.perf_counter() - fallback_start, 2
                 )
 
-        else:
-            answer, sources = answer_locally()
+                # The cloud just failed, so a failed check only warns.
+                if VERIFY_LOCAL:
+                    verification = verify_prepared(answer, question, local_prompt)
+                    verification_passed = verification.passed
+                    verification_failures = verification.failures
+                    show_verification(verification)
 
-        if selected_model == CLOUD_MODEL:
+        else:
+            answer, local_prompt = answer_locally()
+            sources = local_prompt["sources"]
+
+            if VERIFY_LOCAL:
+                verification = verify_prepared(answer, question, local_prompt)
+                verification_passed = verification.passed
+                verification_failures = verification.failures
+                reasons = "; ".join(verification.failures)
+
+                # None when the routing rules keep the question local,
+                # e.g. when the most relevant document is confidential.
+                escalation = None
+                if not verification.passed:
+                    escalation = cloud_escalation(
+                        chunk_sensitivities=chunk_sensitivities,
+                        privacy_risk=privacy_risk
+                    )
+
+                if verification.passed:
+                    show_verification(verification)
+
+                elif escalation is None:
+                    answer_box.warning(
+                        f"Local answer failed verification: {reasons}. "
+                        "The routing rules do not allow the cloud model "
+                        "for this question, so the local answer is kept."
+                    )
+
+                else:
+                    answer_box.warning(
+                        f"Local answer failed verification: {reasons}. "
+                        "Asking cloud model…"
+                    )
+                    cloud_start = time.perf_counter()
+
+                    try:
+                        cloud_prompt = prepare_cloud_prompt(escalation, answer_box)
+
+                        with st.spinner(f"Generating answer using {CLOUD_MODEL}..."):
+                            cloud_answer = generate_answer(cloud_prompt, CLOUD_MODEL)
+
+                    except Exception as error:
+                        cloud_error_message = str(error)[:300]
+                        answer_box.warning(
+                            "Cloud model failed, keeping the local answer. "
+                            f"Reason: {cloud_error_message}"
+                        )
+
+                    else:
+                        escalated = True
+                        actual_model = CLOUD_MODEL
+                        routing_reason = f"{routing_reason} {escalation.reason}"
+                        excluded_confidential = escalation.excluded_confidential
+                        masked_entities = len(cloud_prompt["mapping"])
+                        context_sensitivity = max_sensitivity(cloud_prompt["sources"])
+                        answer = cloud_answer
+                        sources = cloud_prompt["sources"]
+
+                        answer_box.markdown(f"**Answer from {CLOUD_MODEL}:**")
+                        answer_box.write(answer)
+
+                        cloud_verification = verify_prepared(
+                            answer, question, cloud_prompt
+                        )
+                        verification_passed = cloud_verification.passed
+                        verification_failures = (
+                            [f"local: {f}" for f in verification.failures]
+                            + [f"cloud: {f}" for f in cloud_verification.failures]
+                        )
+                        show_verification(cloud_verification)
+
+                    cloud_latency_seconds = round(
+                        time.perf_counter() - cloud_start, 2
+                    )
+
+        if cloud_latency_seconds:
             st.caption(
                 f"Cloud attempt: {cloud_latency_seconds} seconds"
             )
@@ -404,7 +520,8 @@ if ask_button:
         st.info(
             f"Selected model: {selected_model}  \n"
             f"Model used: {actual_model}  \n"
-            f"Fallback used: {'Yes' if fallback_used else 'No'}"
+            f"Fallback used: {'Yes' if fallback_used else 'No'}  \n"
+            f"Escalated after failed verification: {'Yes' if escalated else 'No'}"
         )
 
 
@@ -440,6 +557,9 @@ if ask_button:
             "routing_reason": routing_reason,
             "fallback_used": fallback_used,
             "fallback_reason": cloud_error_message,
+            "verification_passed": verification_passed,
+            "verification_failures": verification_failures,
+            "escalated": escalated,
             "latency_seconds": latency_seconds,
             "status": "success",
             "sources": source_names
@@ -510,6 +630,9 @@ if ask_button:
                 "routing_reason": routing_reason,
                 "fallback_used": fallback_used,
                 "fallback_reason": cloud_error_message,
+                "verification_passed": verification_passed,
+                "verification_failures": verification_failures,
+                "escalated": escalated,
                 "latency_seconds": latency_seconds,
                 "status": "error",
                 "sources": source_names

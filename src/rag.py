@@ -21,6 +21,7 @@ from src.config import (
     CHUNK_OVERLAP,
     TOP_K,
     LOCAL_MAX_CHUNKS,
+    LOCAL_MAX_CHUNKS_COMPLEX,
     BATCH_SIZE,
     RELEVANCE_THRESHOLD,
     RELATIVE_MARGIN,
@@ -594,6 +595,8 @@ SYSTEM_PROMPTS = {
 - Бројки, рокови, износи, улоги и членови од закон пренеси ги точно како во изворот.
 - Разликувај ги обврските на улогата од лицето што ја има улогата.
 - Текст во квадратни загради, на пр. [Security owner role], е ознака во шаблон, а не вистинско име.
+- Ако контекстот содржи ознака од шаблон во квадратни загради наместо вистинска вредност,
+  напиши дека документот е шаблон и не ја наведува таа вредност.
 - Ознаките со големи букви и број во квадратни загради, на пр. [EMAIL_1] или [EMPLOYEE_ID_1],
   заменуваат лични податоци: мора да се задржат точно како што се напишани, без превод или промена.
 - Ако одговорот не е наведен во контекстот, напиши:
@@ -614,6 +617,8 @@ ACCURACY:
 - Copy numbers, deadlines, amounts, roles and article numbers exactly as in the source.
 - Distinguish a role's responsibilities from the person holding that role.
 - Text in square brackets, e.g. [Security owner role], is a template placeholder, not a name.
+- If the context contains a template placeholder in square brackets instead of a real value,
+  say that the document is a template and does not specify it.
 - Placeholders in square brackets like [EMAIL_1] must be kept exactly as written.
   They stand for personal data; do not translate or change them.
 - If the context does not contain the answer, write:
@@ -631,7 +636,8 @@ USER_TEMPLATES = {
 }
 
 def prepare_prompt(question: str, model_choice: str = LOCAL_MODEL,
-                   retrieval_results=None, mask_pii: bool = False) -> dict:
+                   retrieval_results=None, mask_pii: bool = False,
+                   complexity_level: str = "low") -> dict:
     """
     Build the prompts for one question.
 
@@ -642,6 +648,7 @@ def prepare_prompt(question: str, model_choice: str = LOCAL_MODEL,
 
     For any model other than the local one, confidential chunks are
     left out of the prompt and listed in excluded_sources.
+    context is the context part of user_prompt, kept for verification.
     """
     language = detect_language(question)
     retrieval_start = time.perf_counter()
@@ -658,13 +665,16 @@ def prepare_prompt(question: str, model_choice: str = LOCAL_MODEL,
     distances = filtered["distances"][0]
 
     # The local model runs on CPU, where reading the prompt is the slowest
-    # part, so it only gets the best chunks.
+    # part, so it only gets the best chunks; more for harder questions.
     excluded_sources = []
 
     if model_choice == LOCAL_MODEL:
-        texts = texts[:LOCAL_MAX_CHUNKS]
-        sources = sources[:LOCAL_MAX_CHUNKS]
-        distances = distances[:LOCAL_MAX_CHUNKS]
+        max_chunks = (LOCAL_MAX_CHUNKS_COMPLEX
+                      if complexity_level in ("medium", "high")
+                      else LOCAL_MAX_CHUNKS)
+        texts = texts[:max_chunks]
+        sources = sources[:max_chunks]
+        distances = distances[:max_chunks]
     else:
         # Confidential chunks never leave the machine, whatever the
         # router decided.
@@ -681,6 +691,7 @@ def prepare_prompt(question: str, model_choice: str = LOCAL_MODEL,
         "excluded_sources": excluded_sources,
         "system_prompt": SYSTEM_PROMPTS[language],
         "user_prompt": "",
+        "context": "",
         "mapping": {},
         "masked": mask_pii,
     }
@@ -721,6 +732,7 @@ def prepare_prompt(question: str, model_choice: str = LOCAL_MODEL,
     print(f"Retrieval time: {retrieval_seconds:.2f}s, language: {language}")
 
     prepared["user_prompt"] = user_prompt
+    prepared["context"] = context
     prepared["mapping"] = mapping
     return prepared
 
@@ -752,12 +764,13 @@ def generate_answer(prepared: dict, model_choice: str = LOCAL_MODEL,
 
 def ask_question(question: str, model_choice: str = LOCAL_MODEL,
                  retrieval_results=None, stream: bool = False,
-                 mask_pii: bool = False):
+                 mask_pii: bool = False, complexity_level: str = "low"):
     """
     Returns (answer, sources). With stream=True and the local model,
     answer is a generator of text pieces instead of a string.
     """
-    prepared = prepare_prompt(question, model_choice, retrieval_results, mask_pii)
+    prepared = prepare_prompt(question, model_choice, retrieval_results,
+                              mask_pii, complexity_level)
     return generate_answer(prepared, model_choice, stream), prepared["sources"]
 
 
