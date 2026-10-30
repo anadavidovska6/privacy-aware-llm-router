@@ -23,8 +23,8 @@ client = genai.Client(
 # or is out of quota (429), the next Gemini model is used instead
 # of falling back to the local model.
 MODEL_NAMES = [
-    "gemini-3.8-flash",
     "gemini-3.6-flash",
+    "gemini-3.8-flash",
     "gemini-3.5-flash",
     "gemini-3.1-flash-lite",
 ]
