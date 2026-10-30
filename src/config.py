@@ -38,6 +38,30 @@ LOCAL_MAX_CHUNKS = 2      # помалку контекст = побрз лок�
 RELEVANCE_THRESHOLD = 0.55
 RELATIVE_MARGIN = 0.12    # задржи само парчиња блиски до најдоброто
 
+# When True, embedding search is combined with BM25 keyword search
+# (Reciprocal Rank Fusion) and "Член N" / "Article N" questions put
+# chunks of that article first. When False, only embeddings are used
+# (the behavior before hybrid retrieval, kept for the evaluation).
+HYBRID_RETRIEVAL = True
+
+RETRIEVAL_CANDIDATES = 20  # candidates from each method before fusion
+RRF_K = 60                 # standard Reciprocal Rank Fusion constant
+
+# Weights of the two rankings in the fusion. BM25 only matches chunks in
+# the question's language, so it must not outvote the embeddings.
+VECTOR_WEIGHT = 1.0
+KEYWORD_WEIGHT = 0.5
+
+# A BM25 result enters the fusion only from this score on, or when it
+# contains a number from the question (amounts, "Член 5"). Macedonian
+# questions score at most ~7 on unrelated Macedonian chunks.
+BM25_MIN_SCORE = 10.0
+
+# A BM25 match at least this strong passes the relevance filter even
+# when its distance does not. Calibrated on the current documents:
+# off-topic questions score below 5, exact matches 16 and more.
+BM25_STRONG_SCORE = 12.0
+
 
 # --------------------------------------------------
 # COMPLEXITY

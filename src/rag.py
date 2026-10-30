@@ -4,8 +4,10 @@ import time
 from pathlib import Path
 
 import chromadb
+import numpy as np
 import pymupdf
 from docx import Document
+from rank_bm25 import BM25Okapi
 
 from src.embeddings import create_embedding, create_embeddings
 from src.language import detect_language
@@ -23,11 +25,19 @@ from src.config import (
     RELEVANCE_THRESHOLD,
     RELATIVE_MARGIN,
     DEFAULT_SENSITIVITY,
+    HYBRID_RETRIEVAL,
+    RETRIEVAL_CANDIDATES,
+    RRF_K,
+    VECTOR_WEIGHT,
+    KEYWORD_WEIGHT,
+    BM25_MIN_SCORE,
+    BM25_STRONG_SCORE,
 )
 
 DOCUMENTS_DIR = Path("data/documents")
 LABELS_FILE = Path("data/document_labels.json")
 VECTORSTORE_DIR = "vectorstore"
+BM25_INDEX_FILE = Path(VECTORSTORE_DIR) / "bm25_index.json"
 
 COLLECTION_NAME = "enterprise_knowledge"
 COLLECTION_META = {"hnsw:space": "cosine"}
@@ -108,9 +118,12 @@ def extract_text(file_path: Path) -> list[dict]:
 # CHUNKING (по членови/реченици, не по знаци)
 # --------------------------------------------------
 
+ARTICLE_HEADING = re.compile(r"(?:Член|Article)\s+(\d+)")
+
+
 def _split_units(text: str, size: int) -> list[str]:
     units = []
-    for section in re.split(r"(?=Член\s+\d+)", text):
+    for section in re.split(r"(?=(?:Член|Article)\s+\d+)", text):
         for sentence in re.split(r"(?<=[.!?;])\s+|\n+", section):
             sentence = sentence.strip()
             while len(sentence) > size:          # многу долга "реченица"
@@ -143,6 +156,20 @@ def chunk_text(text: str, size: int = CHUNK_SIZE, overlap: int = CHUNK_OVERLAP) 
         chunks.append(current)
 
     return chunks
+
+
+def chunk_articles(chunk: str, current_article: str = "") -> tuple[list[str], str, str]:
+    """
+    Article numbers of a chunk. Chunks rarely start exactly at a heading
+    (overlap, section titles), so returns:
+    - every "Член N" / "Article N" heading in the chunk,
+    - the article it continues from the previous chunks ("" if none),
+    - the article still open at its end, for the next chunk.
+    """
+    headings = list(dict.fromkeys(ARTICLE_HEADING.findall(chunk)))
+    continued = current_article if current_article not in headings else ""
+    last = ARTICLE_HEADING.findall(chunk)[-1] if headings else current_article
+    return headings, continued, last
 
 
 # --------------------------------------------------
@@ -200,8 +227,10 @@ def load_documents():
         document_sensitivity = get_document_sensitivity(file_path.name, labels)
 
         chunk_index = 0
+        current_article = ""
         for page_info in extract_text(file_path):
             for chunk in chunk_text(page_info["text"]):
+                articles, continued, current_article = chunk_articles(chunk, current_article)
                 if is_low_quality_chunk(chunk):
                     continue
                 documents.append({
@@ -210,10 +239,86 @@ def load_documents():
                     "source": file_path.name,
                     "page": page_info["page"],
                     "sensitivity": chunk_sensitivity(chunk, document_sensitivity),
+                    "articles": ",".join(articles),
+                    "continues_article": continued,
                 })
                 chunk_index += 1
 
     return documents
+
+
+# --------------------------------------------------
+# KEYWORD INDEX (BM25)
+# --------------------------------------------------
+
+# Function words that would otherwise match almost every chunk.
+STOPWORDS = {
+    "a", "an", "and", "are", "as", "at", "be", "by", "do", "does", "for",
+    "from", "how", "in", "is", "it", "of", "on", "or", "the", "to", "what",
+    "when", "where", "which", "who", "whom", "with", "i", "me", "my", "we",
+    "our", "you", "your", "can", "this", "that", "there", "have", "has",
+    "а", "во", "да", "дали", "до", "е", "за", "и", "или", "кој", "која", "кое",
+    "кои", "кога", "кому", "колку", "како", "каде", "на", "не", "од", "по",
+    "при", "се", "со", "ќе", "ги", "го", "ја", "ли", "што",
+}
+
+# Words are cut to this many letters, a crude stemmer for both
+# languages: "инцидент"/"инцидентот", "expense"/"expenses".
+STEM_LENGTH = 6
+
+
+def tokenize(text: str) -> list[str]:
+    """Lowercase words without punctuation; works for Cyrillic and Latin."""
+    text = text.lower()
+    text = re.sub(r"(?<=\d)[., ](?=\d{3}\b)", "", text)   # 5,000 -> 5000
+    tokens = []
+    for word in re.findall(r"[^\W_]+", text):
+        if word in STOPWORDS:
+            continue
+        tokens.append(word if word.isdigit() else word[:STEM_LENGTH])
+    return tokens
+
+
+_keyword_cache = {"mtime": None, "index": None}
+
+
+def save_keyword_index(documents: list[dict], path: Path | None = None):
+    path = path or BM25_INDEX_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = {
+        "ids": [d["id"] for d in documents],
+        "tokens": [tokenize(d["text"]) for d in documents],
+        "articles": [d.get("articles", "") for d in documents],
+        "continues_article": [d.get("continues_article", "") for d in documents],
+    }
+    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    _keyword_cache["mtime"] = None
+
+
+def load_keyword_index(path: Path | None = None) -> dict | None:
+    """
+    The BM25 index of the indexed chunks, rebuilt from the saved tokens.
+    A vector store indexed before hybrid retrieval has no index file,
+    so one is built from its chunks (without article numbers).
+    """
+    path = path or BM25_INDEX_FILE
+    if not path.exists():
+        stored = collection.get(include=["documents", "metadatas"])
+        if not stored["ids"]:
+            return None
+        save_keyword_index([
+            {"id": i, "text": t, **(m or {})}
+            for i, t, m in zip(stored["ids"], stored["documents"], stored["metadatas"])
+        ], path)
+
+    mtime = (str(path), path.stat().st_mtime_ns)
+    if _keyword_cache["mtime"] != mtime:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        # BM25Okapi cannot handle a chunk without tokens.
+        data["bm25"] = BM25Okapi([tokens or [""] for tokens in data["tokens"]])
+        data["token_sets"] = [set(tokens) for tokens in data["tokens"]]
+        _keyword_cache.update(mtime=mtime, index=data)
+    return _keyword_cache["index"]
 
 
 # --------------------------------------------------
@@ -227,6 +332,8 @@ def index_documents():
         client.delete_collection(name=COLLECTION_NAME)
     except Exception:
         pass
+    # An old keyword index must not outlive the chunks it describes.
+    BM25_INDEX_FILE.unlink(missing_ok=True)
 
     collection = client.get_or_create_collection(
         name=COLLECTION_NAME, metadata=COLLECTION_META
@@ -248,7 +355,8 @@ def index_documents():
             embeddings=embeddings,
             metadatas=[
                 {"source": d["source"], "page": d["page"] or 0,
-                 "sensitivity": d["sensitivity"]}
+                 "sensitivity": d["sensitivity"], "articles": d["articles"],
+                 "continues_article": d["continues_article"]}
                 for d in batch
             ],
         )
@@ -257,6 +365,7 @@ def index_documents():
         elapsed = time.perf_counter() - start
         print(f"Indexed {done}/{total} ({elapsed:.0f}s)", flush=True)
 
+    save_keyword_index(documents)
     print(f"Indexed {total} document chunks.")
 
 
@@ -264,40 +373,207 @@ def index_documents():
 # RETRIEVAL
 # --------------------------------------------------
 
-def retrieve_documents(question: str, n_results: int = TOP_K):
+CHROMA_KEYS = ["documents", "metadatas", "distances", "ids"]
+# Per-chunk fields hybrid retrieval adds to the Chroma result.
+HYBRID_KEYS = ["methods", "keyword_scores", "article_match"]
+
+QUESTION_ARTICLE = re.compile(r"\b(?:член\w*|чл\.|article|art\.)\s*(\d+)", re.IGNORECASE)
+
+
+def question_article(question: str) -> str:
+    """The article number a question asks about, "" if none."""
+    match = QUESTION_ARTICLE.search(question)
+    return match.group(1) if match else ""
+
+
+ARTICLE_START_MATCH = 3      # the first "Член" heading in the chunk is N
+ARTICLE_HEADING_MATCH = 2    # the chunk has the "Член N" heading further on
+ARTICLE_CONTINUED_MATCH = 1  # the chunk continues article N
+
+
+def article_matches(keyword_index: dict, article: str) -> dict[str, int]:
+    """Chunks of the given article, with how strongly they match."""
+    matches = {}
+    if not article:
+        return matches
+    for chunk_id, headings, continued in zip(
+        keyword_index["ids"], keyword_index["articles"],
+        keyword_index.get("continues_article") or [""] * len(keyword_index["ids"]),
+    ):
+        headings = headings.split(",")
+        if headings[0] == article:
+            matches[chunk_id] = ARTICLE_START_MATCH
+        elif article in headings:
+            matches[chunk_id] = ARTICLE_HEADING_MATCH
+        elif article == continued:
+            matches[chunk_id] = ARTICLE_CONTINUED_MATCH
+    return matches
+
+
+def fuse_rankings(vector_ids: list[str], keyword_ids: list[str],
+                  article_priority: dict[str, int] | None = None,
+                  k: int = RRF_K, vector_weight: float | None = None,
+                  keyword_weight: float | None = None) -> list[tuple[str, str]]:
+    """
+    Weighted Reciprocal Rank Fusion of the two rankings, as (id, method)
+    pairs, best first. method is "vector", "keyword" or "both", or
+    "article" for a chunk found only by its article number. Chunks in
+    article_priority come first (higher priority first), in fused order.
+    The weights default to VECTOR_WEIGHT and KEYWORD_WEIGHT.
+    """
+    article_priority = article_priority or {}
+    weights = {
+        "vector": VECTOR_WEIGHT if vector_weight is None else vector_weight,
+        "keyword": KEYWORD_WEIGHT if keyword_weight is None else keyword_weight,
+    }
+    scores, found = {}, {}
+    for method, ranking in (("vector", vector_ids), ("keyword", keyword_ids)):
+        for rank, chunk_id in enumerate(ranking, start=1):
+            scores[chunk_id] = scores.get(chunk_id, 0.0) + weights[method] / (k + rank)
+            found.setdefault(chunk_id, set()).add(method)
+
+    for chunk_id in sorted(article_priority):
+        scores.setdefault(chunk_id, 0.0)
+        found.setdefault(chunk_id, {"article"})
+
+    # Stable sort: on equal scores the vector ranking decides.
+    ranked = sorted(scores, key=lambda i: (-article_priority.get(i, 0), -scores[i]))
+    return [(i, "both" if len(found[i]) == 2 else next(iter(found[i])))
+            for i in ranked]
+
+
+def cosine_distances(query: list[float], embeddings) -> list[float]:
+    query = np.asarray(query, dtype=float)
+    matrix = np.asarray(embeddings, dtype=float)
+    norms = np.linalg.norm(matrix, axis=1) * np.linalg.norm(query)
+    return (1 - matrix @ query / np.where(norms == 0, 1, norms)).tolist()
+
+
+def retrieve_documents(question: str, n_results: int = TOP_K,
+                       hybrid: bool | None = None):
+    """
+    The n_results best chunks for the question, best first.
+
+    hybrid=None follows HYBRID_RETRIEVAL. Besides the Chroma fields the
+    result has, per chunk, "methods" (vector / keyword / both / article),
+    "keyword_scores" (BM25) and "article_match" (the chunk belongs to
+    the "Член N" / "Article N" named in the question).
+    """
+    if hybrid is None:
+        hybrid = HYBRID_RETRIEVAL
+
     count = collection.count()
     if count == 0:
-        return {"documents": [[]], "metadatas": [[]], "distances": [[]], "ids": [[]]}
+        return {key: [[]] for key in CHROMA_KEYS + HYBRID_KEYS}
 
     query_embedding = create_embedding(question)
+    n_candidates = max(n_results, RETRIEVAL_CANDIDATES) if hybrid else n_results
 
-    return collection.query(
+    vector = collection.query(
         query_embeddings=[query_embedding],
-        n_results=min(n_results, count),
+        n_results=min(n_candidates, count),
         include=["documents", "metadatas", "distances"],
     )
 
+    keyword_index = load_keyword_index() if hybrid else None
+    if keyword_index is None:
+        n = len(vector["ids"][0])
+        return {
+            **{key: vector[key] for key in CHROMA_KEYS},
+            "methods": [["vector"] * n],
+            "keyword_scores": [[0.0] * n],
+            "article_match": [[False] * n],
+        }
+
+    chunks = {
+        chunk_id: (document, metadata, distance)
+        for chunk_id, document, metadata, distance in zip(
+            vector["ids"][0], vector["documents"][0],
+            vector["metadatas"][0], vector["distances"][0],
+        )
+    }
+
+    question_tokens = tokenize(question)
+    scores = keyword_index["bm25"].get_scores(question_tokens)
+    keyword_scores = dict(zip(keyword_index["ids"], scores.tolist()))
+    numbers = {token for token in question_tokens if token.isdigit()}
+    has_number = {
+        chunk_id for chunk_id, tokens in zip(keyword_index["ids"], keyword_index["token_sets"])
+        if numbers & tokens
+    }
+    # Weak keyword matches are ignored (in a Macedonian question about
+    # English documents they are all unrelated Macedonian chunks), but an
+    # exact number from the question is always worth a candidate.
+    keyword_ids = [
+        chunk_id for chunk_id, score in
+        sorted(keyword_scores.items(), key=lambda item: -item[1])
+        if score > 0 and (score >= BM25_MIN_SCORE or chunk_id in has_number)
+    ][:n_candidates]
+
+    article_ids = article_matches(keyword_index, question_article(question))
+
+    ranked = fuse_rankings(vector["ids"][0], keyword_ids, article_ids)[:n_results]
+
+    # Chunks found only by keyword or article number have no distance yet.
+    missing = [chunk_id for chunk_id, _ in ranked if chunk_id not in chunks]
+    if missing:
+        stored = collection.get(ids=missing, include=["documents", "metadatas", "embeddings"])
+        distances = cosine_distances(query_embedding, stored["embeddings"])
+        for chunk_id, document, metadata, distance in zip(
+            stored["ids"], stored["documents"], stored["metadatas"], distances
+        ):
+            chunks[chunk_id] = (document, metadata, distance)
+
+    ranked = [(chunk_id, method) for chunk_id, method in ranked if chunk_id in chunks]
+    ids = [chunk_id for chunk_id, _ in ranked]
+
+    return {
+        "documents": [[chunks[i][0] for i in ids]],
+        "metadatas": [[chunks[i][1] for i in ids]],
+        "distances": [[chunks[i][2] for i in ids]],
+        "ids": [ids],
+        "methods": [[method for _, method in ranked]],
+        "keyword_scores": [[keyword_scores.get(i, 0.0) for i in ids]],
+        "article_match": [[i in article_ids for i in ids]],
+    }
+
 
 def filter_results(results: dict, threshold: float = RELEVANCE_THRESHOLD,
-                   margin: float = RELATIVE_MARGIN) -> dict:
-    """Праг + релативна маргина во однос на најдоброто парче."""
-    docs = (results.get("documents") or [[]])[0] or []
-    metas = (results.get("metadatas") or [[]])[0] or []
+                   margin: float = RELATIVE_MARGIN,
+                   strong_keyword: float = BM25_STRONG_SCORE) -> dict:
+    """
+    Праг + релативна маргина во однос на најдоброто парче.
+    A chunk that fails them is still kept if it is a strong BM25 match
+    or belongs to the article named in the question. The ranking order
+    is kept, so the router still sees the top-ranked chunk first.
+    """
     dists = (results.get("distances") or [[]])[0] or []
-    ids = (results.get("ids") or [[]])[0] or []
+    n = len(dists)
+
+    columns = {}
+    for key in CHROMA_KEYS + HYBRID_KEYS:
+        values = (results.get(key) or [[]])[0] or []
+        # Results from before hybrid retrieval have no hybrid fields.
+        columns[key] = values if len(values) == n else None
+
+    keyword_scores = columns["keyword_scores"] or [0.0] * n
+    article_match = columns["article_match"] or [False] * n
 
     best = min(dists) if dists else None
     keep = [
         i for i, d in enumerate(dists)
-        if d <= threshold and d <= best + margin
+        if (d <= threshold and d <= best + margin)
+        or keyword_scores[i] >= strong_keyword
+        or article_match[i]
     ]
 
-    return {
-        "documents": [[docs[i] for i in keep]],
-        "metadatas": [[metas[i] for i in keep]],
-        "distances": [[dists[i] for i in keep]],
-        "ids": [[ids[i] for i in keep]] if ids else [[]],
-    }
+    filtered = {}
+    for key in CHROMA_KEYS + HYBRID_KEYS:
+        if columns[key] is not None:
+            filtered[key] = [[columns[key][i] for i in keep]]
+        elif key in CHROMA_KEYS:
+            filtered[key] = [[]]
+    return filtered
 
 
 # --------------------------------------------------

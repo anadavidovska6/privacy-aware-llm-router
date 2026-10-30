@@ -17,6 +17,7 @@ from src.rag import (
     get_chunk_sensitivity,
     max_sensitivity,
 )
+from src.config import HYBRID_RETRIEVAL
 from src.privacy import detect_pii
 from src.complexity import analyze_complexity
 from src.local_llm import warmup_local
@@ -188,9 +189,27 @@ if ask_button:
         # Lowered below if confidential chunks are left out of the cloud context.
         context_sensitivity = retrieved_sensitivity
 
-        # За калибрација на прагот: покажи ги дистанците на сите вратени парчиња
-        all_distances = retrieval_results.get("distances", [[]])[0] or []
-        st.caption("Distances: " + ", ".join(f"{d:.3f}" for d in all_distances))
+        # За калибрација на прагот: покажи ги сите вратени парчиња,
+        # по редослед на рангирање, и со кој метод се најдени.
+        kept_ids = set(filtered_retrieval_results.get("ids", [[]])[0])
+        retrieved_rows = []
+        for index, chunk_id in enumerate(retrieval_results["ids"][0]):
+            metadata = retrieval_results["metadatas"][0][index] or {}
+            page = metadata.get("page")
+            retrieved_rows.append({
+                "rank": index + 1,
+                "source": metadata.get("source", "") + (f", p. {page}" if page else ""),
+                "found by": retrieval_results["methods"][0][index],
+                "distance": round(retrieval_results["distances"][0][index], 3),
+                "BM25": round(retrieval_results["keyword_scores"][0][index], 1),
+                "article match": retrieval_results["article_match"][0][index],
+                "sensitivity": get_chunk_sensitivity(metadata),
+                "kept": chunk_id in kept_ids,
+            })
+
+        retrieval_mode = "hybrid" if HYBRID_RETRIEVAL else "vector only"
+        with st.expander(f"Retrieved chunks ({retrieval_mode})"):
+            st.dataframe(retrieved_rows, hide_index=True)
 
         st.write(f"Relevant documents: **{evidence_count}**")
 
