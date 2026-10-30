@@ -130,6 +130,19 @@ def test_log_has_masked_count_but_no_real_values(tmp_path):
     assert row["masked_entities"] == "2"
 
 
+def test_log_keeps_sent_and_retrieved_sensitivity_apart(tmp_path):
+    log_file = tmp_path / "log.csv"
+    logger.log_event({
+        "context_sensitivity": "internal",
+        "retrieved_sensitivity": "confidential",
+        "excluded_confidential": 1,
+    }, log_file)
+
+    row = next(csv.DictReader(log_file.open(encoding="utf-8")))
+    assert row["context_sensitivity"] == "internal"
+    assert row["retrieved_sensitivity"] == "confidential"
+
+
 def test_log_with_old_columns_is_moved_aside(tmp_path):
     log_file = tmp_path / "log.csv"
     log_file.write_text("timestamp,privacy_risk\nx,low\n", encoding="utf-8")

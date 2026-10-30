@@ -6,7 +6,8 @@ from src.masking import mask
 from src.privacy import find_pii_entities
 
 LOG_FILE = Path("results/routing_logs.csv")
-FIELDS = ["timestamp", "privacy_risk", "context_sensitivity", "excluded_confidential", "masked_entities",
+FIELDS = ["timestamp", "privacy_risk", "context_sensitivity", "retrieved_sensitivity",
+          "excluded_confidential", "masked_entities",
           "complexity_level", "complexity_score",
           "evidence_count", "selected_model", "actual_model", "routing_reason",
           "fallback_used", "fallback_reason", "latency_seconds", "status", "sources"]

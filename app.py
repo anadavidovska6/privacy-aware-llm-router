@@ -113,7 +113,8 @@ if ask_button:
     sources = []
 
     evidence_count = 0
-    context_sensitivity = ""
+    context_sensitivity = ""       # of the context sent to the model
+    retrieved_sensitivity = ""     # of every relevant chunk retrieved
     excluded_confidential = 0
     masked_entities = 0
     fallback_used = False
@@ -183,7 +184,9 @@ if ask_button:
         chunk_sensitivities = [
             get_chunk_sensitivity(source) for source in filtered_sources
         ]
-        context_sensitivity = max_sensitivity(filtered_sources)
+        retrieved_sensitivity = max_sensitivity(filtered_sources)
+        # Lowered below if confidential chunks are left out of the cloud context.
+        context_sensitivity = retrieved_sensitivity
 
         # За калибрација на прагот: покажи ги дистанците на сите вратени парчиња
         all_distances = retrieval_results.get("distances", [[]])[0] or []
@@ -191,8 +194,8 @@ if ask_button:
 
         st.write(f"Relevant documents: **{evidence_count}**")
 
-        if context_sensitivity:
-            st.write(f"Context sensitivity: **{context_sensitivity}**")
+        if retrieved_sensitivity:
+            st.write(f"Retrieved sensitivity: **{retrieved_sensitivity}**")
 
 
         if evidence_count == 0:
@@ -291,6 +294,14 @@ if ask_button:
                                 f"- {name}{location} — `confidential`, kept local"
                             )
 
+                    context_sensitivity = max_sensitivity(cloud_prompt["sources"])
+                    with cloud_prompt_box:
+                        st.write(
+                            "Context sensitivity sent to cloud: "
+                            f"**{context_sensitivity}** "
+                            f"(retrieved: {retrieved_sensitivity})"
+                        )
+
                 if cloud_prompt["user_prompt"]:
                     with cloud_prompt_box:
                         if cloud_prompt["masked"]:
@@ -342,6 +353,7 @@ if ask_button:
 
                 # The local model gets the original, unmasked text
                 # and may use every chunk, confidential ones included.
+                context_sensitivity = retrieved_sensitivity
 
                 fallback_start = time.perf_counter()
 
@@ -395,6 +407,7 @@ if ask_button:
         log_event({
             "privacy_risk": privacy_result.get("risk_level", ""),
             "context_sensitivity": context_sensitivity,
+            "retrieved_sensitivity": retrieved_sensitivity,
             "excluded_confidential": excluded_confidential,
             "masked_entities": masked_entities,
             "complexity_level": complexity_result.get(
@@ -464,6 +477,7 @@ if ask_button:
             log_event({
                 "privacy_risk": privacy_result.get("risk_level", ""),
                 "context_sensitivity": context_sensitivity,
+                "retrieved_sensitivity": retrieved_sensitivity,
                 "excluded_confidential": excluded_confidential,
                 "masked_entities": masked_entities,
                 "complexity_level": complexity_result.get(
