@@ -125,6 +125,68 @@ def test_email_with_digits_is_one_entity():
     assert types_in("Пиши на ana.070123456@firma.mk") == ["email"]
 
 
+# --------------------------------------------------
+# ROLE MAILBOXES
+# --------------------------------------------------
+
+@pytest.mark.parametrize("email", [
+    "incident-response@gitlab.com",
+    "security@firma.mk",
+    "leaves@gitlab.com",
+    "panic@gitlab.com",
+    "support@firma.mk",
+    "hr@firma.mk",
+    "info@firma.mk",
+    "privacy@firma.mk",
+    "LeaveSupport@ourtilt.com",      # camelCase
+    "people_operations@gitlab.com",  # underscore
+    "gitlab-laptop-recovery@gitlab.com",
+    "CLO@gitlab.com",
+])
+def test_role_mailbox_is_not_personal_data(email):
+    result = detect_pii(f"Пиши на {email} за помош.")
+    assert result["contains_pii"] is False
+    assert result["risk_level"] == "low"
+
+
+@pytest.mark.parametrize("email", [
+    "marko@firma.mk",
+    "ana.petreska@pharmatech.mk",
+    "rallen@gitlab.com",        # initial + surname
+    "marko.security@firma.mk",  # a name next to a role word
+    "hr.marko@firma.mk",
+    "security2@firma.mk",       # digits are not a role word
+])
+def test_personal_email_is_still_detected(email):
+    assert types_in(f"Пиши на {email} за помош.") == ["email"]
+
+
+def test_role_and_personal_mailbox_in_one_text():
+    text = "Пријави на security@firma.mk или на marko@firma.mk."
+    assert [e["value"] for e in find_pii_entities(text)] == ["marko@firma.mk"]
+
+
+def test_personal_email_is_masked_but_role_mailbox_is_kept():
+    from src.masking import mask_texts
+    [masked], mapping = mask_texts(["Пиши на marko@firma.mk или info@firma.mk."])
+    assert masked == "Пиши на [EMAIL_1] или info@firma.mk."
+    assert mapping == {"[EMAIL_1]": "marko@firma.mk"}
+
+
+def test_role_mailbox_words_are_configurable(monkeypatch):
+    from src import config
+    assert types_in("Пиши на facilities@firma.mk") == ["email"]
+    monkeypatch.setattr(config, "ROLE_MAILBOX_WORDS", config.ROLE_MAILBOX_WORDS | {"facilities"})
+    assert types_in("Пиши на facilities@firma.mk") == []
+
+
+def test_chunk_with_only_role_mailboxes_keeps_its_label():
+    from src import rag
+    chunk = "Report the incident to incident-response@gitlab.com and panic@gitlab.com."
+    assert rag.chunk_sensitivity(chunk, "internal") == "internal"
+    assert rag.chunk_sensitivity("Contact rallen@gitlab.com.", "internal") == "confidential"
+
+
 @pytest.mark.parametrize("employee_id", ["EMP-12345", "EMP-TEST-1042"])
 def test_employee_id_is_detected(employee_id):
     assert detect_pii(f"Check employee {employee_id}.")["detected"] == {

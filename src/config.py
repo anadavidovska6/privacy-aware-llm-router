@@ -20,6 +20,28 @@ VERIFY_LOCAL = True
 
 
 # --------------------------------------------------
+# PERSONAL DATA
+# --------------------------------------------------
+
+# Words that functional (team or role) mailboxes are made of. An e-mail
+# address is not personal data when every word of its local part is in
+# this list, e.g. incident-response@, LeaveSupport@, it_help@. Anything
+# else, such as marko@ or ana.petreska@, is treated as a person.
+# Joined words without a separator must be listed whole.
+ROLE_MAILBOX_WORDS = {
+    "abuse", "accounting", "admin", "ap", "audit", "auditchair", "benefits",
+    "billing", "careers", "clo", "comp", "compliance", "contact", "dpo",
+    "employment", "ethics", "expenses", "finance", "gitlab", "help",
+    "helpdesk", "hr", "incident", "info", "invoices", "it", "jobs",
+    "laptop", "leave", "leaves", "legal", "no", "noreply", "nonuspayroll",
+    "office", "operations", "panic", "payroll", "people", "press", "privacy",
+    "procurement", "recovery", "relations", "reply", "reports", "response",
+    "sales", "security", "support", "team", "teammemberrelations", "travel",
+    "uspayroll",
+}
+
+
+# --------------------------------------------------
 # CHUNKING AND INDEXING
 # --------------------------------------------------
 

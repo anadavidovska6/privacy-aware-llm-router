@@ -84,7 +84,7 @@ def test_mask_then_unmask_round_trip():
 
 def test_masked_prompt_contains_no_real_values(monkeypatch):
     retrieval = {
-        "documents": [["При напуштање, EMP-1042 го враќа лаптопот на it@firma.mk."]],
+        "documents": [["При напуштање, EMP-1042 го враќа лаптопот на ana.petreska@firma.mk."]],
         "metadatas": [[{"source": "it_policy.txt", "page": 0}]],
         "distances": [[0.1]],
         "ids": [["it_0"]],
@@ -100,10 +100,10 @@ def test_masked_prompt_contains_no_real_values(monkeypatch):
     question = "Кои се обврските на вработениот EMP-1042 при напуштање на компанијата?"
     answer, _ = rag.ask_question(question, "Cloud (Gemini)", retrieval, mask_pii=True)
 
-    assert "EMP-1042" not in sent["user"] and "it@firma.mk" not in sent["user"]
+    assert "EMP-1042" not in sent["user"] and "ana.petreska@firma.mk" not in sent["user"]
     assert "[EMPLOYEE_ID_1]" in sent["user"] and "[EMAIL_1]" in sent["user"]
     assert "[EMAIL_1] must be kept exactly as written" not in sent["user"]
-    assert answer == "EMP-1042 го враќа лаптопот, пишува на it@firma.mk [S1]."
+    assert answer == "EMP-1042 го враќа лаптопот, пишува на ana.petreska@firma.mk [S1]."
 
 
 @pytest.mark.parametrize("language", ["mk", "en"])

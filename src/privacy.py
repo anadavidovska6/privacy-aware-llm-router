@@ -1,6 +1,8 @@
 import re
 from datetime import date
 
+from src import config
+
 
 # --------------------------------------------------
 # PATTERNS
@@ -101,6 +103,22 @@ def phone_national_number(value: str) -> str | None:
     return None
 
 
+def is_role_mailbox(email: str) -> bool:
+    """
+    True for a functional mailbox such as incident-response@gitlab.com
+    or LeaveSupport@ourtilt.com, which is not personal data.
+
+    The local part is split on . _ - + and on camelCase, and every word
+    must be in config.ROLE_MAILBOX_WORDS. A local part that looks like a
+    personal name ("marko", "ana.petreska", "rallen") has a word that is
+    not in the list, so it stays personal data.
+    """
+    local = email.split("@", 1)[0]
+    local = re.sub(r"(?<=[a-z])(?=[A-Z])", "-", local)
+    words = [w for w in re.split(r"[._+-]+", local.lower()) if w]
+    return bool(words) and all(w in config.ROLE_MAILBOX_WORDS for w in words)
+
+
 # --------------------------------------------------
 # DETECTION
 # --------------------------------------------------
@@ -139,7 +157,7 @@ def find_pii_entities(text: str) -> list[dict]:
     entities = (
         _find(IBAN_PATTERN, "iban", text)
         + _find(EMBG_PATTERN, "embg", text, is_valid_embg)
-        + _find(EMAIL_PATTERN, "email", text)
+        + _find(EMAIL_PATTERN, "email", text, lambda v: not is_role_mailbox(v))
         + _find(EMPLOYEE_ID_PATTERN, "employee_id", text)
         + _find(PHONE_PATTERN, "phone", text, lambda v: phone_national_number(v) is not None)
     )
@@ -175,6 +193,7 @@ if __name__ == "__main__":
     test_questions = [
         "What is the IT security policy?",
         "What is the policy for ana.petreska@pharmatech.mk?",
+        "Report incidents to incident-response@gitlab.com.",
         "Contact the employee at +389 70 123 456.",
         "Check employee EMP-12345.",
         "Explain the access request process for employee ID EMP-TEST-1042.",

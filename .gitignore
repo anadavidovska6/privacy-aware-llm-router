@@ -7,3 +7,9 @@ vectorstore/
 
 # Runtime routing logs (evaluation results in results/eval/ stay tracked)
 results/routing_logs*.csv
+
+# Corpus documents are not redistributed (GitLab handbook: All Rights
+# Reserved). Recreate data/documents/ with scripts/download_corpus.py.
+data/documents/
+data/other_orgs/
+data/synthetic/

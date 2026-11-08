@@ -1,3 +1,4 @@
+import csv
 import json
 import re
 import time
@@ -37,6 +38,7 @@ from src.config import (
 
 DOCUMENTS_DIR = Path("data/documents")
 LABELS_FILE = Path("data/document_labels.json")
+MANIFEST_FILE = Path("data/corpus_manifest.csv")
 VECTORSTORE_DIR = "vectorstore"
 BM25_INDEX_FILE = Path(VECTORSTORE_DIR) / "bm25_index.json"
 
@@ -56,8 +58,14 @@ collection = client.get_or_create_collection(
 # TEXT EXTRACTION
 # --------------------------------------------------
 
+# Invisible direction marks. Some PDFs (the GitLab Code of Conduct) wrap
+# every word in them and leave out the spaces between words.
+BIDI_MARKS = re.compile("[\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+
+
 def clean_pdf_text(text: str) -> str:
     """PDF често има еден збор по ред; споиме преломи во празно место."""
+    text = BIDI_MARKS.sub("", text.replace("\u202c\u202d", " "))
     text = re.sub(r"\s*\n\s*", " ", text)
     text = re.sub(r"\s{2,}", " ", text)
     return text.strip()
@@ -84,7 +92,7 @@ def extract_text(file_path: Path) -> list[dict]:
     suffix = file_path.suffix.lower()
     pages = []
 
-    if suffix == ".txt":
+    if suffix in (".txt", ".md"):
         pages.append({"text": file_path.read_text(encoding="utf-8"), "page": None})
 
     elif suffix == ".pdf":
@@ -216,16 +224,42 @@ def max_sensitivity(metadatas: list[dict]) -> str:
     return max(levels, key=SENSITIVITY_LEVELS.index)
 
 
+# --------------------------------------------------
+# DOCUMENT TYPES
+# --------------------------------------------------
+
+# How each doc_type is named in the context header the model sees.
+DOC_TYPE_LABELS = {
+    "mk": {"company_policy": "политика на компанијата", "law": "закон",
+           "regulation": "пропис", "guidance": "насоки"},
+    "en": {"company_policy": "company policy", "law": "law",
+           "regulation": "regulation", "guidance": "guidance"},
+}
+
+
+def load_doc_types(manifest_file: Path = MANIFEST_FILE) -> dict:
+    """
+    {filename: doc_type} from the corpus manifest: "company_policy",
+    "law", "regulation" (collective agreement) or "guidance" (regulator).
+    """
+    if not manifest_file.exists():
+        return {}
+    with manifest_file.open(newline="", encoding="utf-8") as f:
+        return {row["filename"]: row["doc_type"] for row in csv.DictReader(f)}
+
+
 def load_documents():
     documents = []
-    supported = {".txt", ".pdf", ".docx"}
+    supported = {".txt", ".md", ".pdf", ".docx"}
     labels = load_document_labels()
+    doc_types = load_doc_types()
 
     for file_path in sorted(DOCUMENTS_DIR.iterdir()):
         if not file_path.is_file() or file_path.suffix.lower() not in supported:
             continue
 
         document_sensitivity = get_document_sensitivity(file_path.name, labels)
+        doc_type = doc_types.get(file_path.name, "unknown")
 
         chunk_index = 0
         current_article = ""
@@ -240,6 +274,7 @@ def load_documents():
                     "source": file_path.name,
                     "page": page_info["page"],
                     "sensitivity": chunk_sensitivity(chunk, document_sensitivity),
+                    "doc_type": doc_type,
                     "articles": ",".join(articles),
                     "continues_article": continued,
                 })
@@ -356,7 +391,8 @@ def index_documents():
             embeddings=embeddings,
             metadatas=[
                 {"source": d["source"], "page": d["page"] or 0,
-                 "sensitivity": d["sensitivity"], "articles": d["articles"],
+                 "sensitivity": d["sensitivity"], "doc_type": d["doc_type"],
+                 "articles": d["articles"],
                  "continues_article": d["continues_article"]}
                 for d in batch
             ],
@@ -604,6 +640,11 @@ SYSTEM_PROMPTS = {
 
 ИЗВОРИ:
 - По секое тврдење наведи го изворот, на пр. [S1]. Не измислувај извори.
+- Видот на секој извор е наведен во заглавието: политика на компанијата, закон, пропис
+  (колективен договор) или насоки (на надлежен орган). Кога е релевантна политиката на
+  компанијата и закон, пропис или насоки, наведи ги одделно (на пр. „Според политиката на
+  компанијата… Според Законот за…“) и никогаш не ги спојувај во едно правило.
+  Ако се разликуваат, кажи го тоа.
 
 Одговори кратко и прецизно: 1–4 реченици или кратка листа.""",
 
@@ -626,6 +667,10 @@ ACCURACY:
 
 SOURCES:
 - Cite the source after each statement, e.g. [S1]. Do not invent citations.
+- Each source header gives its type: company policy, law, regulation (collective agreement)
+  or guidance (from a regulator). When company policy and a law, regulation or guidance are
+  relevant, state them separately (for example "According to company policy… According to
+  the Law on…") and never merge them into one rule. If they differ, say so.
 
 Answer briefly and precisely: 1–4 sentences or a short list.""",
 }
@@ -718,7 +763,9 @@ def prepare_prompt(question: str, model_choice: str = LOCAL_MODEL,
         name = source.get("source", "Unknown source")
         page = source.get("page", 0)
         location = f", page {page}" if page else ""
-        context_parts.append(f"[S{index}] Source: {name}{location}\n{text}")
+        doc_type = DOC_TYPE_LABELS[language].get(source.get("doc_type", ""))
+        kind = f" ({doc_type})" if doc_type else ""
+        context_parts.append(f"[S{index}] Source: {name}{location}{kind}\n{text}")
 
     context = "\n\n---\n\n".join(context_parts)
     user_prompt = USER_TEMPLATES[language].format(context=context, question=question)
