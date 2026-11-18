@@ -361,8 +361,54 @@ def load_keyword_index(path: Path | None = None) -> dict | None:
 # INDEXING (batch + напредок)
 # --------------------------------------------------
 
+EMBED_ATTEMPTS = 3
+EMBED_RETRY_SECONDS = 5
+
+
+def embed_batch(texts: list[str]) -> list[list[float]]:
+    """
+    Embeddings for one batch, retried: a dropped Ollama connection in the
+    middle of a long indexing run must not lose the whole run.
+    """
+    for attempt in range(1, EMBED_ATTEMPTS + 1):
+        try:
+            return create_embeddings(texts)
+        except Exception as error:
+            if attempt == EMBED_ATTEMPTS:
+                raise
+            print(f"Embedding failed ({error}); retry {attempt}/{EMBED_ATTEMPTS - 1}", flush=True)
+            time.sleep(EMBED_RETRY_SECONDS * attempt)
+
+
+def index_counts() -> dict[str, int]:
+    """{source file: number of indexed chunks}."""
+    stored = collection.get(include=["metadatas"])
+    counts: dict[str, int] = {}
+    for metadata in stored["metadatas"]:
+        source = (metadata or {}).get("source", "")
+        counts[source] = counts.get(source, 0) + 1
+    return dict(sorted(counts.items()))
+
+
 def index_documents():
+    """
+    Rebuild the index. Every chunk is embedded before the old index is
+    touched, so a failed run leaves the previous index as it was instead
+    of a half-built one.
+    """
     global collection
+
+    documents = load_documents()
+    total = len(documents)
+    print(f"Total chunks to embed: {total}", flush=True)
+
+    start = time.perf_counter()
+    embeddings = []
+    for i in range(0, total, BATCH_SIZE):
+        embeddings.extend(embed_batch([d["text"] for d in documents[i:i + BATCH_SIZE]]))
+        done = min(i + BATCH_SIZE, total)
+        elapsed = time.perf_counter() - start
+        print(f"Embedded {done}/{total} ({elapsed:.0f}s)", flush=True)
 
     try:
         client.delete_collection(name=COLLECTION_NAME)
@@ -374,21 +420,12 @@ def index_documents():
     collection = client.get_or_create_collection(
         name=COLLECTION_NAME, metadata=COLLECTION_META
     )
-
-    documents = load_documents()
-    total = len(documents)
-    print(f"Total chunks to embed: {total}", flush=True)
-
-    start = time.perf_counter()
-
     for i in range(0, total, BATCH_SIZE):
         batch = documents[i:i + BATCH_SIZE]
-        embeddings = create_embeddings([d["text"] for d in batch])
-
-        collection.upsert(
+        collection.add(
             ids=[d["id"] for d in batch],
             documents=[d["text"] for d in batch],
-            embeddings=embeddings,
+            embeddings=embeddings[i:i + BATCH_SIZE],
             metadatas=[
                 {"source": d["source"], "page": d["page"] or 0,
                  "sensitivity": d["sensitivity"], "doc_type": d["doc_type"],
@@ -398,12 +435,16 @@ def index_documents():
             ],
         )
 
-        done = min(i + BATCH_SIZE, total)
-        elapsed = time.perf_counter() - start
-        print(f"Indexed {done}/{total} ({elapsed:.0f}s)", flush=True)
-
     save_keyword_index(documents)
-    print(f"Indexed {total} document chunks.")
+
+    expected = {d["source"] for d in documents}
+    counts = index_counts()
+    missing = sorted(expected - set(counts))
+    if missing or sum(counts.values()) != total:
+        raise RuntimeError(
+            f"Index incomplete: {sum(counts.values())}/{total} chunks, missing {missing}"
+        )
+    print(f"Indexed {total} chunks from {len(counts)} documents.")
 
 
 # --------------------------------------------------
