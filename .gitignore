@@ -13,3 +13,6 @@ results/routing_logs*.csv
 data/documents/
 data/other_orgs/
 data/synthetic/
+
+# Spreadsheets (manual review copies of the test set)
+*.xlsx

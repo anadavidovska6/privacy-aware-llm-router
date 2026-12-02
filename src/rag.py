@@ -723,7 +723,8 @@ USER_TEMPLATES = {
 
 def prepare_prompt(question: str, model_choice: str = LOCAL_MODEL,
                    retrieval_results=None, mask_pii: bool = False,
-                   complexity_level: str = "low") -> dict:
+                   complexity_level: str = "low",
+                   exclude_confidential: bool = True) -> dict:
     """
     Build the prompts for one question.
 
@@ -734,6 +735,8 @@ def prepare_prompt(question: str, model_choice: str = LOCAL_MODEL,
 
     For any model other than the local one, confidential chunks are
     left out of the prompt and listed in excluded_sources.
+    exclude_confidential=False keeps them (only for the evaluation of
+    the system without sensitivity labels).
     context is the context part of user_prompt, kept for verification.
     """
     language = detect_language(question)
@@ -765,7 +768,8 @@ def prepare_prompt(question: str, model_choice: str = LOCAL_MODEL,
         # Confidential chunks never leave the machine, whatever the
         # router decided.
         keep = [i for i, s in enumerate(sources)
-                if get_chunk_sensitivity(s) != "confidential"]
+                if not exclude_confidential
+                or get_chunk_sensitivity(s) != "confidential"]
         excluded_sources = [s for i, s in enumerate(sources) if i not in keep]
         texts = [texts[i] for i in keep]
         sources = [sources[i] for i in keep]

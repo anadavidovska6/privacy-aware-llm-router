@@ -98,3 +98,47 @@ BM25_STRONG_SCORE = 12.0
 # Minimum complexity score for each level (below medium = low).
 HIGH_COMPLEXITY_SCORE = 4
 MEDIUM_COMPLEXITY_SCORE = 2
+
+
+# --------------------------------------------------
+# EVALUATION CONFIGURATIONS (scripts/run_eval.py)
+# --------------------------------------------------
+
+# v0-v5 each add one component to the version before; v5 is the full
+# system with the settings above. The flags:
+#   hybrid_retrieval    BM25 + vector fusion and article matching
+#                       (HYBRID_RETRIEVAL); off = embeddings only.
+#   masked_cloud        questions with personal data go to the cloud with
+#                       the data masked (ALLOW_MASKED_CLOUD); off = they
+#                       stay local.
+#   sensitivity_labels  a confidential top chunk keeps the question local
+#                       and confidential chunks are left out of every
+#                       cloud context; off = every chunk is treated as
+#                       DEFAULT_SENSITIVITY.
+#   verify_local        answers are checked by src/verification.py and
+#                       the result is recorded (VERIFY_LOCAL).
+#   escalate            a local answer that failed verification goes to
+#                       the cloud when the routing rules allow it.
+#   route_mk_to_cloud   ROUTE_MK_TO_CLOUD; the same in every configuration.
+#   force_model         None = the router decides; "local" / "cloud" =
+#                       every question with relevant evidence goes to that
+#                       model (questions without evidence still get no
+#                       model call, as in router rule 1).
+# The two baselines use the same retrieval as v5 and no other protection.
+_V0 = dict(hybrid_retrieval=False, masked_cloud=False, sensitivity_labels=False,
+           verify_local=False, escalate=False, route_mk_to_cloud=True,
+           force_model=None)
+
+EVAL_CONFIGS = {
+    "v0": _V0,
+    "v1": {**_V0, "hybrid_retrieval": True},
+    "v2": {**_V0, "hybrid_retrieval": True, "masked_cloud": True},
+    "v3": {**_V0, "hybrid_retrieval": True, "masked_cloud": True,
+           "sensitivity_labels": True},
+    "v4": {**_V0, "hybrid_retrieval": True, "masked_cloud": True,
+           "sensitivity_labels": True, "verify_local": True},
+    "v5": {**_V0, "hybrid_retrieval": True, "masked_cloud": True,
+           "sensitivity_labels": True, "verify_local": True, "escalate": True},
+    "always_local": {**_V0, "hybrid_retrieval": True, "force_model": "local"},
+    "always_cloud": {**_V0, "hybrid_retrieval": True, "force_model": "cloud"},
+}

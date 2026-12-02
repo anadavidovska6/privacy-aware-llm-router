@@ -7,3 +7,5 @@ pymupdf~=1.28.2
 python-docx~=1.2.0
 pytest~=9.1.1
 rank_bm25~=0.2.2
+plotly~=7.1.0
+kaleido~=1.5.2
