@@ -237,3 +237,37 @@ def test_timeouts_of_a_direct_client_call_are_transient():
 
     assert is_transient(ReadTimeout("timed out"))
     assert is_transient(ConnectError("refused"))
+
+
+# --------------------------------------------------
+# QUOTA USED UP (scripts/judge.py stops at once)
+# --------------------------------------------------
+
+def quota_error(status="RESOURCE_EXHAUSTED", message="You exceeded your current quota"):
+    return errors.APIError(429, {"error": {"code": 429, "message": message, "status": status}})
+
+
+def test_quota_exhausted_is_recognised():
+    from scripts.eval_runtime import is_quota_exhausted
+    assert is_quota_exhausted(quota_error())
+    assert is_quota_exhausted(quota_error(status="X", message="Quota exceeded"))
+    assert is_quota_exhausted(quota_error(message="x"))          # status RESOURCE_EXHAUSTED
+    assert not is_quota_exhausted(api_error(429))                # 429 without quota words
+    assert not is_quota_exhausted(api_error(503))
+
+
+def test_stop_on_quota_raises_without_waiting():
+    from scripts.eval_runtime import QuotaExhausted, call_with_backoff
+    waits = []
+    gemini = FakeGemini(quota_error())
+    with pytest.raises(QuotaExhausted):
+        call_with_backoff(lambda: gemini("s", "u"), sleep=waits.append, stop_on_quota=True)
+    assert waits == [] and gemini.calls == 1
+
+
+def test_quota_is_retried_without_stop_on_quota():
+    from scripts.eval_runtime import call_with_backoff
+    waits = []
+    gemini = FakeGemini(quota_error())
+    assert call_with_backoff(lambda: gemini("s", "u"), sleep=waits.append) == "answer"
+    assert waits == [10]

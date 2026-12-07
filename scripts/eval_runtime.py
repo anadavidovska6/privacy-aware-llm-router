@@ -46,6 +46,18 @@ class GeminiError(Exception):
     """Gemini failed with an error that waiting will not fix."""
 
 
+class QuotaExhausted(Exception):
+    """HTTP 429 with "quota" or "RESOURCE_EXHAUSTED": the model's quota is used up."""
+
+
+def is_quota_exhausted(error: Exception) -> bool:
+    """True for a 429 whose message mentions "quota" or "RESOURCE_EXHAUSTED"."""
+    if getattr(error, "code", None) != 429:
+        return False
+    text = f"{getattr(error, 'status', '') or ''} {error}"
+    return "quota" in text.lower() or "RESOURCE_EXHAUSTED" in text
+
+
 def is_transient(error: Exception) -> bool:
     """
     True for errors worth waiting for: HTTP 429, 503 and 504, timeouts
@@ -96,12 +108,13 @@ class RateLimiter:
 
 
 def call_with_backoff(function, backoff=BACKOFF_SECONDS, sleep=time.sleep,
-                      on_retry=None):
+                      on_retry=None, stop_on_quota=False):
     """
     function(), retried after each wait in backoff while it fails with a
     transient error. Raises CloudUnavailable when every attempt failed
     that way, GeminiError at once for any other error. on_retry() is
-    called before each retry.
+    called before each retry. With stop_on_quota, a 429 that says the
+    quota is used up raises QuotaExhausted at once instead of waiting.
     """
     last_error = None
     for wait in [0] + list(backoff):
@@ -112,6 +125,8 @@ def call_with_backoff(function, backoff=BACKOFF_SECONDS, sleep=time.sleep,
         try:
             return function()
         except Exception as error:
+            if stop_on_quota and is_quota_exhausted(error):
+                raise QuotaExhausted(describe(error)) from error
             if not is_transient(error):
                 raise GeminiError(describe(error)) from error
             last_error = error

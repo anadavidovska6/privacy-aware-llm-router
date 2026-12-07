@@ -10,18 +10,23 @@ rule, without a call.
 
 Grades are cached in eval/results/judge_cache.jsonl, keyed by the judge
 model, the prompt version, the question and the answer, so an answer is
-never paid for twice. All grades are written to
-eval/results/judgments.jsonl for scripts/stats.py.
+never paid for twice. The grades are written to
+eval/results/judgments.jsonl for scripts/stats.py; grades of configs not
+graded in this run are kept there.
 
 Requests are limited by --rpm (default 10 per minute) and transient
 errors (429, 503, 504, timeouts) are retried after 10, 30, 60, 120 and
-300 s, as in scripts/run_eval.py (scripts/eval_runtime.py). An answer
+300 s, as in scripts/run_eval.py (scripts/eval_runtime.py), except a 429
+that says the quota is used up ("quota" / "RESOURCE_EXHAUSTED"): the
+judge then stops at once with exit code 2, so the same config can be
+run again with another --model. An answer
 that still cannot be graded is skipped and not cached, so the next run
 grades only the skipped answers.
 
 A reproducible 20% sample (seed 42) of the graded answers goes to
-eval/human_check.csv for manual grading. An existing file is never
-overwritten (it may hold your grades); pass --resample to replace it.
+eval/human_check.csv for manual grading, drawn from the grades of every
+config in eval/results/judgments.jsonl. A file that already holds manual
+grades (human_verdict) is never overwritten; pass --resample to replace it.
 
 Usage:
     python scripts/judge.py
@@ -47,7 +52,8 @@ from scripts.eval_metrics import (  # noqa: E402
     sample_for_human_check,
 )
 from scripts.eval_runtime import (  # noqa: E402
-    BACKOFF_SECONDS, CloudUnavailable, GeminiError, RateLimiter, call_with_backoff,
+    BACKOFF_SECONDS, CloudUnavailable, GeminiError, QuotaExhausted, RateLimiter,
+    call_with_backoff,
 )
 
 PROMPT_VERSION = "1"
@@ -138,7 +144,8 @@ def parse_reply(text: str, category: str) -> dict:
 def ask_judge(model: str, row: dict, answer: str) -> dict:
     """
     One grade. Transient API errors are retried with the backoff of
-    scripts/eval_runtime.py (CloudUnavailable when it is exhausted); a
+    scripts/eval_runtime.py (CloudUnavailable when it is exhausted,
+    QuotaExhausted at once when the quota is used up); a
     reply that is not a valid grade is asked again BAD_REPLY_ATTEMPTS times.
     """
     prompt = USER_TEMPLATE.format(answer=answer, **row)
@@ -158,7 +165,8 @@ def ask_judge(model: str, row: dict, answer: str) -> dict:
 
     for _ in range(BAD_REPLY_ATTEMPTS):
         try:
-            return parse_reply(call_with_backoff(request), row["category"])
+            return parse_reply(call_with_backoff(request, stop_on_quota=True),
+                               row["category"])
         except (ValueError, TypeError):
             continue
     raise BadReply(f"no valid grade in {BAD_REPLY_ATTEMPTS} replies")
@@ -169,9 +177,27 @@ def results_files(names: list[str] | None) -> list[Path]:
     return [RESULTS_DIR / f"{n}.jsonl" for n in names if (RESULTS_DIR / f"{n}.jsonl").exists()]
 
 
+def load_answers(names: set[str]) -> dict:
+    """(config, id) -> the system's answer, from eval/results/<config>.jsonl."""
+    answers = {}
+    for path in results_files(sorted(names)):
+        with path.open(encoding="utf-8") as f:
+            for record in map(json.loads, filter(str.strip, f)):
+                answers[(record["config"], record["id"])] = record.get("answer") or ""
+    return answers
+
+
+def has_human_grades() -> bool:
+    with HUMAN_CHECK.open(newline="", encoding="utf-8") as f:
+        return any((r.get("human_verdict") or "").strip() for r in csv.DictReader(f))
+
+
 def write_human_check(judgments: list[dict], questions: dict, resample: bool):
-    if HUMAN_CHECK.exists() and not resample:
-        print(f"{HUMAN_CHECK} exists, left unchanged (use --resample to replace it).")
+    # A file without any human_verdict is replaced, so the sample always
+    # covers every graded config; one with grades only on --resample.
+    if HUMAN_CHECK.exists() and not resample and has_human_grades():
+        print(f"{HUMAN_CHECK} has manual grades, left unchanged "
+              "(use --resample to replace it).")
         return
     items = sorted(judgments, key=lambda j: (j["config"], j["id"]))
     sample = sample_for_human_check(items)
@@ -237,6 +263,12 @@ def main():
                         continue
                     try:
                         entry = ask_judge(args.model, row, answer)
+                    except QuotaExhausted as error:
+                        # Grades so far are cached; nothing else is written.
+                        print(f"  {record['config']} {record['id']}: quota of {args.model} "
+                              f"used up ({str(error)[:150]}). Stopped; run this config "
+                              "again with another --model.")
+                        sys.exit(2)
                     except (CloudUnavailable, GeminiError, BadReply) as error:
                         # Not cached, so the next run grades exactly this row again.
                         skipped += 1
@@ -263,18 +295,28 @@ def main():
         skipped_total += skipped
         print(f"{path.stem}: {new} graded, {cached} from cache, {skipped} skipped")
 
+    # Keep the grades of configs not graded in this run.
+    graded = {j["config"] for j in judgments}
+    kept = []
+    if JUDGMENTS_FILE.exists():
+        with JUDGMENTS_FILE.open(encoding="utf-8") as f:
+            kept = [j for j in map(json.loads, filter(str.strip, f))
+                    if j["config"] not in graded]
     with JUDGMENTS_FILE.open("w", encoding="utf-8") as f:
-        for j in judgments:
+        for j in kept + judgments:
             f.write(json.dumps({k: v for k, v in j.items() if k != "answer"},
                                ensure_ascii=False) + "\n")
-    print(f"{len(judgments)} grades -> {JUDGMENTS_FILE}")
+    print(f"{len(judgments)} grades (+{len(kept)} kept from other configs) -> {JUDGMENTS_FILE}")
 
     if skipped_total:
         # A sample drawn now would miss the skipped answers for good.
         print(f"{skipped_total} answer(s) skipped; run judge.py again to grade them. "
               f"{HUMAN_CHECK} is written once every answer is graded.")
         return
-    write_human_check(judgments, questions, args.resample)
+    answers = load_answers({j["config"] for j in kept})
+    all_judgments = [{**j, "answer": answers.get((j["config"], j["id"]), "")}
+                     for j in kept] + judgments
+    write_human_check(all_judgments, questions, args.resample)
 
 
 if __name__ == "__main__":
